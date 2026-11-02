@@ -18,7 +18,8 @@ class TiebaSource
         FloorReplyReader,
         ProfileReader,
         RelationshipInteractor,
-        RelationshipStateReader {
+        RelationshipStateReader,
+        FollowingAuthorsReader {
   TiebaSource._(this._secureStorage);
 
   static const _credentialKey = 'tieba.bduss';
@@ -52,7 +53,13 @@ class TiebaSource
       final credential = await _secureStorage.read(key: _credentialKey);
       if (credential != null && credential.isNotEmpty) {
         _sessionStatus = TiebaSessionStatus.fromResponse(
-          mapOf(jsonDecode(await MixsocialCore.loginTieba(credential))),
+          mapOf(
+            jsonDecode(
+              await MixsocialCore.loginTieba(
+                credential,
+              ).timeout(const Duration(milliseconds: 2200)),
+            ),
+          ),
         );
       }
     } catch (error) {
@@ -129,6 +136,22 @@ class TiebaSource
         .map((Object? value) => value.toString())
         .where((String value) => value.isNotEmpty)
         .toList();
+  }
+
+  Future<List<FollowedForum>> followingForumDetails() async {
+    await _startup;
+    return listOfMaps(
+      jsonDecode(await MixsocialCore.followingForumDetailsTieba()),
+    ).map(FollowedForum.fromJson).where((item) => item.name.isNotEmpty).toList();
+  }
+
+  @override
+  Future<AuthorPage> followingAuthors({String cursor = ''}) async {
+    await _startup;
+    return AuthorPage.decode(
+      await MixsocialCore.followingAuthorsTieba(cursor: cursor),
+      source: SourceId.tieba,
+    );
   }
 
   @override

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
@@ -77,6 +78,9 @@ class XhsWebSource
 
   final WebViewController controller;
   Completer<Uri>? _pageFinished;
+  int _navigationGeneration = 0;
+  String? _navigationMarker;
+  bool _navigationStarted = false;
   Future<void> _operationTail = Future<void>.value();
   int _readGeneration = 0;
   String? _activeListKey;
@@ -105,12 +109,16 @@ class XhsWebSource
     await controller.setBackgroundColor(const Color(0xFFFFFFFF));
     final platform = controller.platform;
     if (platform is AndroidWebViewController) {
+      await AndroidWebViewController.enableDebugging(kDebugMode);
       await platform.setUseWideViewPort(true);
       await platform.setMixedContentMode(MixedContentMode.alwaysAllow);
       await platform.setMediaPlaybackRequiresUserGesture(false);
     }
     await controller.setNavigationDelegate(
       NavigationDelegate(
+        onPageStarted: (_) {
+          source._navigationStarted = source._pageFinished != null;
+        },
         onNavigationRequest: (NavigationRequest request) {
           final uri = Uri.tryParse(request.url);
           return uri != null && source._allowed(uri)
@@ -118,14 +126,12 @@ class XhsWebSource
               : NavigationDecision.prevent;
         },
         onPageFinished: (String url) {
-          unawaited(source._desktopizePage());
-          final completer = source._pageFinished;
-          if (completer != null && !completer.isCompleted) {
-            completer.complete(Uri.parse(url));
-          }
+          unawaited(source._onPageFinished(url));
         },
         onWebResourceError: (WebResourceError error) {
-          if (error.isForMainFrame != true) return;
+          if (error.isForMainFrame != true || !source._navigationStarted) {
+            return;
+          }
           final completer = source._pageFinished;
           if (completer != null && !completer.isCompleted) {
             completer.completeError(
@@ -256,7 +262,10 @@ class XhsWebSource
       _exclusiveRead(() async {
         final listKey = 'browse:${channel.id}';
         if (cursor.isEmpty || _activeListKey != listKey) {
-          await _navigate(Uri.parse(_exploreUrl));
+          await _navigate(
+            Uri.parse(_exploreUrl),
+            allowReadableFeed: channel != FeedChannel.following,
+          );
           if (channel == FeedChannel.following) {
             final activated = await _scriptBool(xhsActivateChannelScript('关注'));
             if (!activated) throw StateError('当前小红书网页没有可用的关注频道入口');
@@ -286,26 +295,32 @@ class XhsWebSource
       });
 
   @override
-  Future<FeedPage> search(String query, {String cursor = ''}) =>
-      _exclusiveRead(() async {
-        final keyword = query.trim();
-        if (keyword.isEmpty) throw ArgumentError('请输入搜索词');
-        final uri = Uri.https(
-          'www.xiaohongshu.com',
-          '/search_result',
-          <String, String>{'keyword': keyword, 'source': 'web_explore_feed'},
-        );
-        final listKey = 'search:$keyword:${_searchFilters.key}';
-        if (cursor.isEmpty || _activeListKey != listKey) {
-          await _navigate(uri);
-          await _applySearchFilters();
-          _activeListKey = listKey;
-        }
-        final script = xhsFeedScript.replaceAll('state.feed', 'state.search');
-        return cursor.isNotEmpty
-            ? _loadMoreFeed(script, cursor: cursor)
-            : _scrollablePage(FeedPage.decode(await _waitForJson(script)));
-      });
+  Future<FeedPage> search(String query, {String cursor = ''}) => _exclusiveRead(
+    () async {
+      final keyword = query.trim();
+      if (keyword.isEmpty) throw ArgumentError('请输入搜索词');
+      final uri = Uri.https(
+        'www.xiaohongshu.com',
+        // The slashless endpoint redirects to HTTP on some deployments.
+        // Request the canonical HTTPS route directly.
+        '/search_result/',
+        <String, String>{'keyword': keyword, 'source': 'web_explore_feed'},
+      );
+      final listKey = 'search:$keyword:${_searchFilters.key}';
+      final script = xhsSearchFeedScript(keyword);
+      if (cursor.isEmpty || _activeListKey != listKey) {
+        await _navigate(uri);
+        // The SSR shell can finish before login checks, results and filter
+        // controls mount. Wait for the initial search before changing filters.
+        if (!_searchFilters.isDefault) await _waitForJson(script);
+        await _applySearchFilters();
+        _activeListKey = listKey;
+      }
+      return cursor.isNotEmpty
+          ? _loadMoreFeed(script, cursor: cursor)
+          : _scrollablePage(FeedPage.decode(await _waitForJson(script)));
+    },
+  );
 
   @override
   Future<FeedDetail> detail(ContentRef ref) => detailPage(ref);
@@ -606,12 +621,14 @@ class XhsWebSource
   @override
   Future<void> follow(ProfileRef profile, bool value) => _exclusive(() async {
     _requireXhsProfile(profile);
-    await _navigate(_profileUri(profile));
-    var current = '';
-    for (var attempt = 0; attempt < 32; attempt++) {
-      current = await _scriptString(xhsFollowStateScript(profile.id));
-      if (current == 'true' || current == 'false') break;
-      await Future<void>.delayed(const Duration(milliseconds: 250));
+    var current = await _scriptString(xhsFollowStateScript(profile.id));
+    if (current != 'true' && current != 'false') {
+      await _navigate(_profileUri(profile));
+      for (var attempt = 0; attempt < 32; attempt++) {
+        current = await _scriptString(xhsFollowStateScript(profile.id));
+        if (current == 'true' || current == 'false') break;
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      }
     }
     if (current != 'true' && current != 'false') {
       throw StateError('小红书关注状态尚未加载，请在网页检查登录或验证状态');
@@ -756,10 +773,22 @@ class XhsWebSource
     if (before.hasMore && before.items.length < previousCount) {
       throw StateError('正在恢复先前的小红书列表，请点击继续加载');
     }
+    // A timed-out read can finish in the website before the user retries. Return
+    // that unseen page instead of waiting for yet another network request.
+    if (previousCount > 0 && before.items.length > previousCount) {
+      return _scrollablePage(before);
+    }
     if (!before.hasMore) return _scrollablePage(before);
     final known = before.items.map((item) => item.key).toSet();
-    await controller.scrollBy(0, 1800);
+    if (!await _scriptBool(xhsLoadMoreFeedScript)) {
+      throw StateError('小红书列表尚未就绪，请重试');
+    }
     for (var attempt = 0; attempt < 20; attempt++) {
+      if (attempt > 0 && attempt % 4 == 0) {
+        // Search data can arrive before the WebView lays out its list. Follow
+        // later height changes while keeping the original bounded read wait.
+        await _scriptBool(xhsLoadMoreFeedScript);
+      }
       await Future<void>.delayed(const Duration(milliseconds: 250));
       final page = FeedPage.decode(await _waitForJson(script));
       if (!page.hasMore ||
@@ -787,15 +816,86 @@ class XhsWebSource
     return task;
   }
 
-  Future<void> _navigate(Uri uri) async {
+  Future<void> _navigate(Uri uri, {bool allowReadableFeed = false}) async {
     if (!_allowed(uri)) throw StateError('已阻止非小红书页面：$uri');
     _activeListKey = null;
     _activeDetailId = null;
     _activeProfileKey = null;
+    // Android can deliver a late finish callback for the previous document,
+    // including when reloading the exact same URL. Mark it before navigating
+    // so neither that callback nor its already-loaded state can start a write.
+    final marker = '${++_navigationGeneration}';
+    await controller.runJavaScript(
+      'window.__mixsocialXhsNavigationMarker = ${jsonEncode(marker)}',
+    );
     final completer = Completer<Uri>();
     _pageFinished = completer;
-    await controller.loadRequest(uri);
-    await completer.future.timeout(const Duration(seconds: 45));
+    _navigationMarker = marker;
+    _navigationStarted = false;
+    try {
+      await controller.loadRequest(uri);
+      if (allowReadableFeed) {
+        unawaited(_completeReadableFeed(uri, marker, completer));
+      }
+      await completer.future.timeout(const Duration(seconds: 45));
+    } finally {
+      if (identical(_pageFinished, completer)) {
+        _pageFinished = null;
+        _navigationMarker = null;
+        _navigationStarted = false;
+      }
+    }
+  }
+
+  Future<void> _completeReadableFeed(
+    Uri uri,
+    String marker,
+    Completer<Uri> completer,
+  ) async {
+    while (identical(_pageFinished, completer) && !completer.isCompleted) {
+      if (_navigationStarted) {
+        try {
+          final ready = await _scriptBool(
+            xhsReadableFeedScript(uri.toString(), marker),
+          );
+          if (ready && identical(_pageFinished, completer)) {
+            await _desktopizePage();
+            if (identical(_pageFinished, completer) && !completer.isCompleted) {
+              completer.complete(uri);
+            }
+            return;
+          }
+        } catch (_) {
+          // The JavaScript context can disappear during navigation. A later
+          // read or the normal page-finished callback can complete the load.
+        }
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 75));
+    }
+  }
+
+  Future<void> _onPageFinished(String url) async {
+    final completer = _pageFinished;
+    if (completer == null || completer.isCompleted) {
+      await _desktopizePage();
+      return;
+    }
+    if (!_navigationStarted) return;
+    try {
+      final ready = await _scriptBool(
+        'document.readyState === "complete"'
+        ' && window.__mixsocialXhsNavigationMarker !== ${jsonEncode(_navigationMarker)}'
+        ' && location.href === ${jsonEncode(url)}',
+      );
+      if (!ready || !identical(_pageFinished, completer)) return;
+      await _desktopizePage();
+      if (identical(_pageFinished, completer) && !completer.isCompleted) {
+        completer.complete(Uri.parse(url));
+      }
+    } catch (_) {
+      // Redirects may replace the execution context. Only a finish callback
+      // from the new document can complete this navigation.
+    }
   }
 
   Future<void> _desktopizePage() async {
@@ -830,20 +930,14 @@ class XhsWebSource
   }
 
   Future<void> _ensureSearchFilterPanel() async {
-    if (await _scriptBool(
-      "document.querySelector('div.filter-panel') !== null",
-    )) {
-      return;
-    }
-    if (!await _scriptBool(xhsOpenSearchFiltersScript)) {
-      throw StateError('小红书搜索页没有找到筛选入口');
-    }
+    var opened = false;
     for (var attempt = 0; attempt < 12; attempt++) {
       if (await _scriptBool(
         "document.querySelector('div.filter-panel') !== null",
       )) {
         return;
       }
+      if (!opened) opened = await _scriptBool(xhsOpenSearchFiltersScript);
       await Future<void>.delayed(const Duration(milliseconds: 200));
     }
     throw StateError('小红书搜索筛选面板未打开');
@@ -852,7 +946,17 @@ class XhsWebSource
   Future<String> _waitForJson(String script, {int attempts = 24}) async {
     for (var attempt = 0; attempt < attempts; attempt++) {
       final value = await _scriptString(script);
-      if (value.startsWith('{') || value.startsWith('[')) return value;
+      if (value.startsWith('{') || value.startsWith('[')) {
+        final decoded = jsonDecode(value);
+        if (decoded is Map && decoded['sourceError'] != null) {
+          throw StateError(
+            decoded['sourceError'] == 'login'
+                ? '小红书搜索需要登录，请在官方网页登录后重试'
+                : '小红书搜索暂时不可用，请重试或打开官方网页查看',
+          );
+        }
+        return value;
+      }
       await Future<void>.delayed(const Duration(milliseconds: 300));
     }
     throw TimeoutException('等待小红书页面数据超时');

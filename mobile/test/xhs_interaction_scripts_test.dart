@@ -18,6 +18,7 @@ Future<void> _runJavaScript(String body) async {
 const assert = require('node:assert/strict');
 global.window = global;
 global.location = {href: 'https://www.xiaohongshu.com/explore/note-1'};
+global.getComputedStyle = (node) => ({display: node.display || 'block', visibility: node.visibility || 'visible'});
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 (async () => {
 ''' +
@@ -744,6 +745,46 @@ assert.equal(state(), '');
 ''',
     );
   });
+
+  test(
+    'responsive hidden follow headers do not make the target ambiguous',
+    () async {
+      await _runJavaScript(
+        r'''
+global.location = new URL('https://www.xiaohongshu.com/explore/note-1');
+let clicked = 0;
+const button = {
+  textContent: '关注', getAttribute: () => null, closest: () => null,
+  click: () => { clicked++; },
+};
+const hiddenButton = {...button, parentElement: {display: 'none'}, click: () => { throw new Error('hidden'); }};
+const wrongButton = {...button, click: () => { throw new Error('wrong author'); }};
+const header = (id, control, origin = location.origin) => ({
+  querySelectorAll: (selector) => selector.startsWith('a[')
+    ? [{href: origin + '/user/profile/' + id}] : [control],
+});
+global.document = {querySelectorAll: () => [
+  header('profile-1', button), header('profile-1', hiddenButton),
+  header('profile-10', wrongButton), header('other', wrongButton),
+  header('profile-1', wrongButton, 'https://example.org'),
+]};
+''' +
+            'assert.equal(' +
+            xhsFollowStateScript('profile-1') +
+            ', "false");\n' +
+            'assert.equal(' +
+            xhsClickFollowScript(true, 'profile-1') +
+            ', true);\n' +
+            r'''
+assert.equal(clicked, 1);
+button.parentElement = {visibility: 'hidden'};
+''' +
+            'assert.equal(' +
+            xhsFollowStateScript('profile-1') +
+            ', "");',
+      );
+    },
+  );
 
   test(
     'unfollow confirmation is scoped and never clicks after sending',

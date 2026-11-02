@@ -4,10 +4,12 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mixsocial_mobile/src/app_controller.dart';
 import 'package:mixsocial_mobile/src/detail_screen.dart';
+import 'package:mixsocial_mobile/src/following_screen.dart';
 import 'package:mixsocial_mobile/src/forum_screen.dart';
 import 'package:mixsocial_mobile/src/local_settings.dart';
 import 'package:mixsocial_mobile/src/models.dart';
 import 'package:mixsocial_mobile/src/reader_tools_screen.dart';
+import 'package:mixsocial_mobile/src/social_text.dart';
 import 'package:mixsocial_mobile/src/tieba_source.dart';
 import 'package:mixsocial_mobile/src/xhs_web_source.dart';
 import 'package:mixsocial_mobile/src/zhihu_source.dart';
@@ -29,19 +31,49 @@ FeedItem _item(SourceId source, [String id = '17']) => FeedItem(
 );
 
 class _Xhs implements XhsWebSource {
+  bool missingFollowingEntry = false;
   @override
   SourceId get id => SourceId.xhs;
   @override
   Set<SourceCapability> get capabilities => {SourceCapability.follow};
   @override
-  Future<FeedPage> browse(FeedChannel channel, {String cursor = ''}) async =>
-      FeedPage(items: [_item(SourceId.xhs)]);
+  Future<FeedPage> browse(FeedChannel channel, {String cursor = ''}) async {
+    if (channel == FeedChannel.following && missingFollowingEntry) {
+      throw StateError('当前小红书网页没有可用的关注频道入口');
+    }
+    return FeedPage(items: [_item(SourceId.xhs)]);
+  }
+
+  @override
+  Future<void> follow(ProfileRef profile, bool value) async {}
+
+  @override
+  Future<ProfilePage> profile(
+    ProfileRef profile, {
+    ProfileSection section = ProfileSection.notes,
+    String cursor = '',
+  }) async => ProfilePage(
+    ref: profile,
+    name: '小红书关注作者',
+    items: [
+      FeedItem(
+        ref: ContentRef(source: SourceId.xhs, id: 'note-from-${profile.id}'),
+        title: '来自已关注作者的笔记',
+        author: Author(ref: profile, id: profile.id, name: '小红书关注作者'),
+        stats: const ItemStats(),
+      ),
+    ],
+    following: true,
+  );
+
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _Tieba implements TiebaSource {
   List<String> forums = [];
+  List<FollowedForum> forumDetails = [];
+  List<Author> followedAuthors = [];
   bool authorFollowing = false;
   int authorWrites = 0;
   int forumWrites = 0;
@@ -62,11 +94,28 @@ class _Tieba implements TiebaSource {
   }
 
   @override
+  Future<List<FollowedForum>> followingForumDetails() async {
+    if (failFollowing) throw StateError('offline');
+    if (forumDetails.isNotEmpty) return forumDetails;
+    return forums.map((name) => FollowedForum(name: name)).toList();
+  }
+
+  @override
+  Future<AuthorPage> followingAuthors({String cursor = ''}) async =>
+      AuthorPage(authors: followedAuthors);
+
+  int lastForumSortType = 0;
+  List<FeedItem>? customForumItems;
+
+  @override
   Future<FeedPage> forum(
     String forum, {
     String cursor = '',
     int sortType = 0,
-  }) async => FeedPage(items: [_item(SourceId.tieba)]);
+  }) async {
+    lastForumSortType = sortType;
+    return FeedPage(items: customForumItems ?? [_item(SourceId.tieba)]);
+  }
   @override
   Future<ProfilePage> profile(
     ProfileRef ref, {
@@ -110,6 +159,7 @@ class _Tieba implements TiebaSource {
 class _Zhihu implements ZhihuSource {
   bool authorFollowing = false;
   int authorWrites = 0;
+  List<Author> followedAuthors = [];
   Future<void> Function()? onAuthorFollow;
   @override
   bool get enabled => true;
@@ -117,6 +167,21 @@ class _Zhihu implements ZhihuSource {
   Set<SourceCapability> get capabilities => {SourceCapability.follow};
   @override
   Future<bool> following(ProfileRef profile) async => authorFollowing;
+  @override
+  Future<AuthorPage> followingAuthors({String cursor = ''}) async =>
+      AuthorPage(authors: followedAuthors);
+  @override
+  Future<ProfilePage> profile(
+    ProfileRef profile, {
+    ProfileSection section = ProfileSection.notes,
+    String cursor = '',
+  }) async => ProfilePage(
+    ref: profile,
+    name: '知乎答主',
+    description: '编程与架构',
+    items: [_item(SourceId.zhihu, profile.id)],
+    following: authorFollowing,
+  );
   @override
   Future<void> follow(ProfileRef profile, bool value) async {
     authorWrites++;
@@ -455,6 +520,149 @@ void main() {
       response.complete();
       await writing;
       expect(controller.confirmedForumFollowing('golang'), isTrue);
+    },
+  );
+
+  testWidgets(
+    'FollowingHubScreen displays synced authors, Tieba forum levels, and supports unfollowing',
+    (tester) async {
+      tieba.followedAuthors = [
+        const Author(
+          ref: ProfileRef(source: SourceId.tieba, id: '42', token: 'tb.1.go'),
+          id: '42',
+          name: 'Go吧大神',
+          description: '专注 Go 并发与运行时',
+          following: true,
+        ),
+      ];
+      zhihu.followedAuthors = [
+        const Author(
+          ref: ProfileRef(source: SourceId.zhihu, id: '88', token: 'zh-user'),
+          id: '88',
+          name: '知乎架构师',
+          description: '分布式系统设计',
+          following: true,
+        ),
+      ];
+      tieba.forumDetails = [
+        const FollowedForum(
+          id: '101',
+          name: 'golang',
+          level: 12,
+          levelName: '大神',
+          score: 1580,
+          nextScore: 2000,
+          signed: true,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(home: FollowingHubScreen(controller: controller)),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Go吧大神'), findsOneWidget);
+      expect(find.text('知乎架构师'), findsOneWidget);
+      expect(find.text('专注 Go 并发与运行时'), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('following-tab-forums')));
+      await tester.pumpAndSettle();
+      expect(find.text('golang吧'), findsOneWidget);
+      expect(find.text('Lv.12 大神'), findsOneWidget);
+      expect(find.text('经验 1580/2000'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'ForumScreen supports good-thread tab, collapsible top threads, and SocialRichText emoticons',
+    (tester) async {
+      tieba.customForumItems = [
+        FeedItem(
+          ref: const ContentRef(source: SourceId.tieba, id: 't1'),
+          title: '置顶吧规一',
+          author: _author(SourceId.tieba, '1'),
+          stats: const ItemStats(),
+          tags: const ['golang吧', '置顶'],
+        ),
+        FeedItem(
+          ref: const ContentRef(source: SourceId.tieba, id: 't2'),
+          title: '置顶公告二',
+          author: _author(SourceId.tieba, '2'),
+          stats: const ItemStats(),
+          tags: const ['golang吧', '置顶'],
+        ),
+        FeedItem(
+          ref: const ContentRef(source: SourceId.tieba, id: 't3'),
+          title: '置顶活动三',
+          author: _author(SourceId.tieba, '3'),
+          stats: const ItemStats(),
+          tags: const ['golang吧', '置顶'],
+        ),
+        FeedItem(
+          ref: const ContentRef(source: SourceId.tieba, id: 'g1'),
+          title: '精品技术帖',
+          author: _author(SourceId.tieba, '4'),
+          stats: const ItemStats(),
+          tags: const ['golang吧', '精华'],
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Column(
+            children: [
+              const SocialRichText(
+                text: '前排围观 #(滑稽) #(自定义神表情) 支持一下',
+                source: SourceId.tieba,
+              ),
+              Expanded(
+                child: ForumScreen(controller: controller, forum: 'golang'),
+              ),
+            ],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.textContaining('😏', findRichText: true),
+        findsOneWidget,
+      );
+      expect(
+        find.text('[自定义神表情]', findRichText: true),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('forum-top-threads-banner')), findsOneWidget);
+      expect(find.text('展开全部 3 条置顶'), findsOneWidget);
+      expect(find.text('精品技术帖'), findsOneWidget);
+      expect(find.text('精'), findsOneWidget);
+
+      await tester.tap(find.text('精华'));
+      await tester.pumpAndSettle();
+      expect(tieba.lastForumSortType, 2);
+    },
+  );
+
+  test(
+    'XHS following channel falls back to locally followed XHS authors when web entry is missing',
+    () async {
+      final xhsSource = controller.xhs as _Xhs;
+      xhsSource.missingFollowingEntry = true;
+      const author = Author(
+        ref: ProfileRef(source: SourceId.xhs, id: 'xhs-u1'),
+        id: 'xhs-u1',
+        name: '小红书关注作者',
+      );
+      await controller.follow(author.ref, true, author: author);
+      await controller.selectSource(SourceId.xhs);
+      await controller.selectChannel(FeedChannel.following);
+
+      expect(controller.error, isNull);
+      expect(controller.items.single.title, '来自已关注作者的笔记');
+      expect(
+        controller.notices.any((msg) => msg.contains('已聚合本机关注的')),
+        isTrue,
+      );
     },
   );
 }

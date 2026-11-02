@@ -6,6 +6,277 @@ import 'package:mixsocial_mobile/src/xhs_scripts.dart';
 
 void main() {
   test(
+    'feed pagination follows document and nested container growth',
+    () async {
+      for (final nested in [false, true]) {
+        final result = await _execute(
+          '''(() => {
+          const first = $xhsLoadMoreFeedScript;
+          target.scrollHeight = 8000;
+          const second = $xhsLoadMoreFeedScript;
+          document.querySelector = () => null;
+          const missing = $xhsLoadMoreFeedScript;
+          return {first, second, missing, scrolls};
+        })()''',
+          setup:
+              '''
+          const scrolls = [];
+          const root = {
+            clientHeight: 0, scrollHeight: 4600, overflowY: 'auto',
+            scrollTo: options => scrolls.push(['document', options.top]),
+          };
+          const nested = {
+            clientHeight: 800, scrollHeight: 4600, overflowY: 'scroll',
+            parentElement: root,
+            scrollTo: options => scrolls.push(['nested', options.top]),
+          };
+          const target = ${nested ? 'nested' : 'root'};
+          const feed = {clientHeight: 4400, scrollHeight: 4400,
+            parentElement: target};
+          document.scrollingElement = root;
+          document.querySelector = selector =>
+            selector === '.feeds-container' ? feed : null;
+        ''',
+        );
+        expect(result['value'], {
+          'first': true,
+          'second': true,
+          'missing': false,
+          'scrolls': [
+            [nested ? 'nested' : 'document', 4600],
+            [nested ? 'nested' : 'document', 8000],
+          ],
+        });
+      }
+    },
+  );
+
+  test(
+    'readable feed rejects old documents, wrong routes and empty shells',
+    () async {
+      const url = 'https://www.xiaohongshu.com/explore';
+      for (final values in <List<Object?>>[
+        [
+          url,
+          'navigation-2',
+          [
+            {'id': 'old'},
+          ],
+          false,
+        ],
+        [
+          'https://www.xiaohongshu.com/search_result/',
+          null,
+          [
+            {'id': 'other'},
+          ],
+          false,
+        ],
+        [url, null, [], false],
+        [
+          url,
+          null,
+          [
+            {'id': 'advert', 'modelType': 'advert'},
+          ],
+          false,
+        ],
+        [
+          url,
+          null,
+          [
+            {'id': 'fresh', 'modelType': 'note'},
+          ],
+          true,
+        ],
+      ]) {
+        final result = await _execute(
+          xhsReadableFeedScript(url, 'navigation-2'),
+          state: {
+            'feed': {
+              'feeds': {'value': values[2]},
+            },
+          },
+          setup:
+              'const location = {href: ${jsonEncode(values[0])}}; '
+              'window.__mixsocialXhsNavigationMarker = ${jsonEncode(values[1])};',
+        );
+        expect(result['value'], values[3]);
+      }
+    },
+  );
+
+  test(
+    'opening search filters does not click the hover panel closed',
+    () async {
+      final result = await _execute(
+        xhsOpenSearchFiltersScript,
+        setup: '''
+        let opened = false;
+        document.querySelector = (selector) => selector === 'div.filter-panel'
+          ? (opened ? {} : null)
+          : {dispatchEvent: () => { opened = true; }, click: () => { clicks++; opened = false; }};
+      ''',
+      );
+      expect(result['value'], isTrue);
+      expect(result['clicks'], 0);
+    },
+  );
+
+  test(
+    'search accepts the canonical route with or without trailing slash',
+    () async {
+      for (final path in ['/search_result', '/search_result/']) {
+        final result = await _parse(
+          xhsSearchFeedScript('Flutter'),
+          state: {
+            'search': {
+              'searchContext': {'keyword': 'Flutter'},
+              'state': 'success',
+              'feeds': [],
+              'hasMore': false,
+            },
+          },
+          setup: 'window.location = {pathname: ${jsonEncode(path)}};',
+        );
+        expect(result['items'], isEmpty);
+      }
+    },
+  );
+
+  test(
+    'search does not treat the initial SSR shell as an empty result',
+    () async {
+      // Public search HTML on 2026-10-29 exposes this state before fetching.
+      final result = await _execute(
+        xhsSearchFeedScript('Flutter'),
+        state: {
+          'search': {
+            'state': 'auto',
+            'searchContext': {'keyword': 'Flutter'},
+            'feeds': [],
+            'hasMore': true,
+            'firstEnterSearchPage': true,
+          },
+        },
+      );
+      expect(result['value'], '');
+    },
+  );
+
+  test(
+    'search reports a visible login prompt instead of zero results',
+    () async {
+      final result = await _parse(
+        xhsSearchFeedScript('Flutter'),
+        state: {
+          'search': {'state': 'auto', 'feeds': [], 'hasMore': true},
+        },
+        setup: '''
+        document.querySelector = (selector) =>
+          selector === '.login-container' ? {parentElement: null} : null;
+      ''',
+      );
+      expect(result['sourceError'], 'login');
+    },
+  );
+
+  test(
+    'search waits for its keyword and for a filter reload to finish',
+    () async {
+      for (final values in [
+        ['另一个查询', 'success'],
+        ['Flutter', 'loading'],
+      ]) {
+        final result = await _execute(
+          xhsSearchFeedScript('Flutter'),
+          state: {
+            'search': {
+              'searchContext': {'keyword': values[0]},
+              'state': values[1],
+              'feeds': [
+                {
+                  'id': 'old-result',
+                  'noteCard': {'displayTitle': '旧结果'},
+                },
+              ],
+              'hasMore': true,
+            },
+          },
+        );
+        expect(result['value'], '');
+      }
+    },
+  );
+
+  test('ready search results ignore a hidden login dialog', () async {
+    final result = await _parse(
+      xhsSearchFeedScript('Flutter'),
+      state: {
+        'search': {
+          'searchContext': {'keyword': 'Flutter'},
+          'state': {'value': 'success'},
+          'firstEnterSearchPage': false,
+          'feeds': {
+            '_value': [
+              {
+                'id': 'ready',
+                'noteCard': {'displayTitle': '搜索结果'},
+              },
+            ],
+          },
+          'hasMore': {'value': true},
+        },
+      },
+      setup: '''
+        document.querySelector = (selector) =>
+          selector === '.login-container' ? {hidden: true} : null;
+      ''',
+    );
+    expect((result['items'] as List).single['title'], '搜索结果');
+    expect(result['hasMore'], isTrue);
+  });
+
+  test(
+    'search distinguishes pending, confirmed empty and failed results',
+    () async {
+      final state = <String, Object?>{
+        'searchContext': {'keyword': 'Flutter'},
+        'state': 'success',
+        'feeds': [],
+        'hasMore': true,
+      };
+      final pending = await _execute(
+        xhsSearchFeedScript('Flutter'),
+        state: {'search': state},
+      );
+      expect(pending['value'], '');
+      final emptyView = await _parse(
+        xhsSearchFeedScript('Flutter'),
+        state: {'search': state},
+        setup:
+            "document.querySelector = (s) => s === '.search-empty-wrapper' ? {} : null;",
+      );
+      expect(emptyView['items'], isEmpty);
+      expect(emptyView['hasMore'], false);
+      final ended = await _parse(
+        xhsSearchFeedScript('Flutter'),
+        state: {
+          'search': {...state, 'hasMore': false},
+        },
+      );
+      expect(ended['items'], isEmpty);
+      final failed = await _parse(
+        xhsSearchFeedScript('Flutter'),
+        state: {
+          'search': {...state, 'state': 'error'},
+        },
+      );
+      expect(failed['sourceError'], 'unavailable');
+    },
+  );
+
+  test(
     'feed thumbnails select the largest default scene, not preview',
     () async {
       final result = await _parse(
@@ -346,7 +617,8 @@ Future<Map<String, dynamic>> _execute(
         querySelector: () => null,
         querySelectorAll: () => [],
       };
-      const getComputedStyle = () => ({display: 'block', visibility: 'visible'});
+      const getComputedStyle = node => ({display: 'block', visibility: 'visible',
+        overflowY: node.overflowY || 'visible'});
       const MouseEvent = function() {};
       let clicks = 0;
       $setup

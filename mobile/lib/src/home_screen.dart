@@ -12,6 +12,8 @@ import 'deliberate_refresh_indicator.dart';
 import 'design_system.dart';
 import 'detail_screen.dart';
 import 'feed_widgets.dart';
+import 'following_screen.dart';
+import 'forum_preferences.dart';
 import 'forum_screen.dart';
 import 'login_screen.dart';
 import 'models.dart';
@@ -39,20 +41,50 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
       <SourceId, ScrollController>{};
   final ScrollController _searchScrollController = ScrollController();
   final Map<String, double> _sessionOffsets = {};
+  final ForumPreferencesStore _forumPreferences = ForumPreferencesStore();
+  List<String> _pinnedForums = [];
+  List<String> _recentForums = [];
+  bool _restoringOffset = false;
+  bool _showBackToTop = false;
+  int _navigationVersion = 0;
+  double _channelDragDistance = 0;
+  String get _offsetKey =>
+      '${_destination == 1 ? 'search' : 'home'}:${widget.controller.sessionKey}';
+
+  void _saveOffset(String key, double offset) {
+    _sessionOffsets.remove(key);
+    _sessionOffsets[key] = offset.clamp(0, 1e7);
+    while (_sessionOffsets.length > 40) {
+      _sessionOffsets.remove(_sessionOffsets.keys.first);
+    }
+  }
+
+  void _persistOffsets() {
+    unawaited(
+      widget.controller.settings
+          .setFeedSessionOffsets(Map.of(_sessionOffsets))
+          .catchError((Object _) {}),
+    );
+  }
 
   void _rememberVisibleOffset() {
     final scroll = _destination == 1
         ? _searchScrollController
         : _scrollControllers[widget.controller.source];
     if (scroll?.hasClients ?? false) {
-      _sessionOffsets[widget.controller.sessionKey] = scroll!.offset;
+      _saveOffset(_offsetKey, scroll!.offset);
     }
+    _restoringOffset = true;
   }
 
   void _restoreVisibleOffset() {
-    final key = widget.controller.sessionKey;
+    final key = _offsetKey;
+    final version = _navigationVersion;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || key != widget.controller.sessionKey) return;
+      if (!mounted || key != _offsetKey || version != _navigationVersion) {
+        return;
+      }
+      if (widget.controller.loading && widget.controller.items.isEmpty) return;
       final scroll = _destination == 1
           ? _searchScrollController
           : _scrollControllers[widget.controller.source];
@@ -61,7 +93,62 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
           (_sessionOffsets[key] ?? 0).clamp(0, scroll.position.maxScrollExtent),
         );
       }
+      _restoringOffset = false;
+      _updateBackToTop(scroll);
     });
+  }
+
+  void _updateBackToTop(ScrollController? scroll) {
+    final show =
+        _destination == 0 &&
+        (scroll?.hasClients ?? false) &&
+        scroll!.offset > 700;
+    if (mounted && show != _showBackToTop) {
+      setState(() => _showBackToTop = show);
+    }
+  }
+
+  Future<void> _loadForumShortcuts() async {
+    try {
+      final lists = await Future.wait([
+        _forumPreferences.pinnedForums(),
+        widget.controller.recentForums(),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        _pinnedForums = lists[0];
+        _recentForums = lists[1];
+      });
+    } catch (_) {
+      // Keep the current shortcuts if local storage is temporarily unavailable.
+    }
+  }
+
+  Future<void> _returnToTop() async {
+    final scroll = _scrollControllers[widget.controller.source];
+    if (scroll == null || !scroll.hasClients) return;
+    if (scroll.offset > 8) {
+      await scroll.animateTo(
+        0,
+        duration: const Duration(milliseconds: 280),
+        curve: Curves.easeOutCubic,
+      );
+    } else if (!widget.controller.loading) {
+      await widget.controller.manualRefresh();
+    }
+  }
+
+  void _finishChannelDrag(DragEndDetails details) {
+    final velocity = details.primaryVelocity ?? 0;
+    if (_channelDragDistance.abs() < 64 &&
+        !(velocity.abs() > 450 && _channelDragDistance.abs() > 16)) {
+      return;
+    }
+    final direction = _channelDragDistance < 0 ? 1 : -1;
+    final index = widget.controller.channel.index + direction;
+    if (index >= 0 && index < FeedChannel.values.length) {
+      unawaited(_selectChannel(FeedChannel.values[index]));
+    }
   }
 
   final TextEditingController _searchTextController = TextEditingController();
@@ -98,10 +185,13 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
       _searchNavigationChanged,
     );
     _searchTextController.addListener(_searchInputChanged);
-    _searchScrollController.addListener(
-      () => _loadMoreNearEnd(_searchScrollController),
-    );
+    _searchScrollController.addListener(() {
+      if (_destination != 1) return;
+      _scheduleScrollSave(widget.controller.source, _searchScrollController);
+      _loadMoreNearEnd(_searchScrollController);
+    });
     unawaited(_prepareScrollControllers());
+    unawaited(_loadForumShortcuts());
     unawaited(_loadSearchHistory(_historySource));
     _linkSubscription = _incomingLinks.events.listen((event) {
       if (_pendingLinks.length >= 8) _pendingLinks.removeAt(0);
@@ -167,22 +257,32 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
   }
 
   Future<void> _prepareScrollControllers() async {
+    final savedSessions = await widget.controller.settings.feedSessionOffsets();
     final offsets = await Future.wait<double>(
       SourceId.values.map(widget.controller.settings.scrollOffsetFor),
     );
     if (!mounted) return;
+    _sessionOffsets.addAll(savedSessions);
+    _restoringOffset = true;
+    _sessionOffsets.putIfAbsent(
+      _offsetKey,
+      () => offsets[widget.controller.source.index],
+    );
     for (var index = 0; index < SourceId.values.length; index++) {
       final source = SourceId.values[index];
       final scrollController = ScrollController(
         initialScrollOffset: offsets[index],
       );
       scrollController.addListener(() {
+        if (_destination != 0 || source != widget.controller.source) return;
         _scheduleScrollSave(source, scrollController);
+        _updateBackToTop(scrollController);
         _loadMoreNearEnd(scrollController);
       });
       _scrollControllers[source] = scrollController;
     }
     setState(() {});
+    _restoreVisibleOffset();
   }
 
   void _controllerChanged() {
@@ -193,6 +293,7 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
       unawaited(_loadSearchHistory(source));
     }
     setState(() {});
+    if (_restoringOffset && !widget.controller.loading) _restoreVisibleOffset();
   }
 
   Future<void> _loadSearchHistory(SourceId source) =>
@@ -280,7 +381,8 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
   }
 
   void _loadMoreNearEnd(ScrollController scrollController) {
-    if (scrollController.hasClients &&
+    if (!_restoringOffset &&
+        scrollController.hasClients &&
         widget.controller.paginationError == null &&
         scrollController.position.extentAfter < 640) {
       unawaited(widget.controller.loadMore());
@@ -288,17 +390,12 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
   }
 
   void _scheduleScrollSave(SourceId source, ScrollController scrollController) {
+    if (_restoringOffset || !scrollController.hasClients) return;
+    _saveOffset(_offsetKey, scrollController.offset);
     if (_scrollSaveTimer?.isActive ?? false) return;
     _scrollSaveTimer = Timer(const Duration(milliseconds: 450), () {
       _scrollSaveTimer = null;
-      if (scrollController.hasClients) {
-        unawaited(
-          widget.controller.settings.setScrollOffset(
-            source,
-            scrollController.offset,
-          ),
-        );
-      }
+      _persistOffsets();
     });
   }
 
@@ -306,20 +403,14 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
     SourceId source, {
     bool preserveSearch = false,
   }) async {
+    if (source == widget.controller.source) return;
     _rememberVisibleOffset();
-    final previous = widget.controller.source;
-    final previousScroll = preserveSearch ? null : _scrollControllers[previous];
-    if (previousScroll?.hasClients ?? false) {
-      await widget.controller.settings.setScrollOffset(
-        previous,
-        previousScroll!.offset,
-      );
-    }
+    final version = ++_navigationVersion;
     await widget.controller.selectSource(
       source,
       preserveSearch: preserveSearch,
     );
-    _restoreVisibleOffset();
+    if (mounted && version == _navigationVersion) _restoreVisibleOffset();
   }
 
   Future<void> _selectSearchSource(SourceId source) async {
@@ -343,9 +434,19 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
   }
 
   Future<void> _selectChannel(FeedChannel channel) async {
+    if (channel == widget.controller.channel) return;
     _rememberVisibleOffset();
+    final version = ++_navigationVersion;
     await widget.controller.selectChannel(channel);
-    _restoreVisibleOffset();
+    if (mounted && version == _navigationVersion) _restoreVisibleOffset();
+  }
+
+  Future<void> _selectFollowingMode(TiebaFollowingMode mode) async {
+    if (mode == widget.controller.tiebaFollowingMode) return;
+    _rememberVisibleOffset();
+    final version = ++_navigationVersion;
+    await widget.controller.selectTiebaFollowingMode(mode);
+    if (mounted && version == _navigationVersion) _restoreVisibleOffset();
   }
 
   Future<void> _submitSearch(String value) async {
@@ -358,6 +459,7 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
     );
     FocusManager.instance.primaryFocus?.unfocus();
     _rememberVisibleOffset();
+    final navigationVersion = ++_navigationVersion;
     if (query.isNotEmpty) {
       final source = widget.controller.source;
       unawaited(
@@ -368,31 +470,27 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
       );
     }
     await widget.controller.search(query);
-    _restoreVisibleOffset();
+    if (mounted && navigationVersion == _navigationVersion) {
+      _restoreVisibleOffset();
+    }
   }
 
   Future<void> _selectDestination(int value) async {
     if (_destination == value) {
       if (value == 0) {
-        final scrollController = _scrollControllers[widget.controller.source];
-        if (scrollController?.hasClients ?? false) {
-          await scrollController!.animateTo(
-            0,
-            duration: const Duration(milliseconds: 260),
-            curve: Curves.easeOut,
-          );
-        }
+        await _returnToTop();
       }
       return;
     }
     final leavingSearch = _destination == 1 && value != 1;
+    final version = ++_navigationVersion;
     _rememberVisibleOffset();
     if (value == 1) widget.controller.enterSearch();
     _searchNavigationVersion++;
     unawaited(HapticFeedback.selectionClick());
     setState(() => _destination = value);
     if (leavingSearch) await widget.controller.restoreFeed();
-    if (mounted) {
+    if (mounted && version == _navigationVersion) {
       if (value == 1) {
         _searchTextController.text = widget.controller.searchQuery;
       }
@@ -404,8 +502,25 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
     unawaited(_openItemAsync(item));
   }
 
+  void _openItemMedia(FeedItem item, MediaItem selected, int index) {
+    unawaited(widget.controller.recordHistory(item).catchError((Object _) {}));
+    final images = item.media.where((m) => m.kind != 'video').toList();
+    if (images.isEmpty) {
+      _openItem(item);
+      return;
+    }
+    unawaited(
+      openMediaPreview(
+        context,
+        source: item.ref.source,
+        media: selected,
+        images: images,
+      ),
+    );
+  }
+
   Future<void> _openItemAsync(FeedItem item) async {
-    await widget.controller.recordHistory(item);
+    unawaited(widget.controller.recordHistory(item).catchError((Object _) {}));
     if (!mounted) return;
     await Navigator.push<void>(
       context,
@@ -416,14 +531,35 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
     );
   }
 
-  void _openForum(String forum) {
-    Navigator.push<void>(
+  Future<void> _openForum(String forum) async {
+    await Navigator.push<void>(
       context,
       MaterialPageRoute<void>(
         builder: (_) =>
             ForumScreen(controller: widget.controller, forum: forum),
       ),
     );
+    if (mounted) await _loadForumShortcuts();
+  }
+
+  Future<void> _openForumHub() async {
+    await Navigator.push<void>(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => ForumHubScreen(controller: widget.controller),
+      ),
+    );
+    if (mounted) await _loadForumShortcuts();
+  }
+
+  Future<void> _openFollowingHub() async {
+    await Navigator.push<void>(
+      context,
+      MaterialPageRoute<void>(
+        builder: (_) => FollowingHubScreen(controller: widget.controller),
+      ),
+    );
+    if (mounted) await _loadForumShortcuts();
   }
 
   void _openProfile(Author author) {
@@ -448,8 +584,33 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
       builder: (_) =>
           _XhsSearchFilterSheet(initial: widget.controller.xhsSearchFilters),
     );
-    if (filters != null) {
+    if (mounted &&
+        filters != null &&
+        filters.key != widget.controller.xhsSearchFilters.key) {
+      _rememberVisibleOffset();
+      final version = ++_navigationVersion;
       await widget.controller.setXhsSearchFilters(filters);
+      if (mounted && version == _navigationVersion) _restoreVisibleOffset();
+    }
+  }
+
+  Future<void> _openSourceLogin(SourceId id) async {
+    final loggedIn = await Navigator.push<bool>(
+      context,
+      MaterialPageRoute<bool>(
+        builder: (_) => switch (id) {
+          SourceId.xhs => XhsLoginScreen(controller: widget.controller),
+          SourceId.tieba => TiebaLoginScreen(controller: widget.controller),
+          SourceId.zhihu => ZhihuLoginScreen(controller: widget.controller),
+          SourceId.all => XhsLoginScreen(controller: widget.controller),
+        },
+      ),
+    );
+    if (!mounted || loggedIn != true) return;
+    if (widget.controller.sourceErrors.containsKey(id)) {
+      await widget.controller.retrySource(id);
+    } else if (widget.controller.items.isEmpty) {
+      await widget.controller.refresh();
     }
   }
 
@@ -489,18 +650,12 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
       _searchNavigationChanged,
     );
     _scrollSaveTimer?.cancel();
+    _rememberVisibleOffset();
+    _persistOffsets();
     _restorableDestination.dispose();
     _searchScrollController.dispose();
     _searchTextController.dispose();
     for (final entry in _scrollControllers.entries) {
-      if (entry.value.hasClients) {
-        unawaited(
-          widget.controller.settings.setScrollOffset(
-            entry.key,
-            entry.value.offset,
-          ),
-        );
-      }
       entry.value.dispose();
     }
     super.dispose();
@@ -516,48 +671,135 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
     final extendNavigationRail =
         navigationLayout == AppNavigationLayout.extendedRail;
     final destinations = <Widget>[
-      Column(
-        children: <Widget>[
-          _SourceSelector(
-            selected: controller.source,
-            onSelected: _selectSource,
-          ),
-          _ChannelSelector(
-            selected: controller.channel,
-            onSelected: _selectChannel,
-          ),
-          if (controller.loading) const LinearProgressIndicator(minHeight: 2),
-          Expanded(
-            child: !feedReady
-                ? const AppLoadingView(message: '正在恢复你的阅读位置')
-                : _FeedBody(
-                    controller: controller,
-                    scrollController: _scrollControllers[controller.source]!,
-                    onOpen: _openItem,
-                    onAuthorTap: _openProfile,
-                    onForumTap: _openForum,
-                    onBlockForum: _blockForum,
-                    onAuthorActions: _authorActions,
-                  ),
-          ),
-        ],
-      ),
-      _SearchPage(
-        controller: controller,
-        textController: _searchTextController,
-        scrollController: _searchScrollController,
-        onSearch: _submitSearch,
-        onSourceSelected: _selectSearchSource,
-        history: _searchHistory[controller.source] ?? const <String>[],
-        onRemoveHistory: _removeSearchHistory,
-        onClearHistory: _clearSearchHistory,
-        onOpen: _openItem,
-        onAuthorTap: _openProfile,
-        onForumTap: _openForum,
-        onBlockForum: _blockForum,
-        onAuthorActions: _authorActions,
-        onXhsFilters: _openXhsFilters,
-      ),
+      _destination != 0
+          ? const SizedBox.shrink()
+          : SafeArea(
+              bottom: false,
+              child: GestureDetector(
+                key: const Key('home-channel-swipe'),
+                behavior: HitTestBehavior.translucent,
+                onHorizontalDragStart: (_) => _channelDragDistance = 0,
+                onHorizontalDragUpdate: (details) =>
+                    _channelDragDistance += details.delta.dx,
+                onHorizontalDragEnd: _finishChannelDrag,
+                child: !feedReady
+                    ? const AppLoadingView(message: '正在恢复你的阅读位置')
+                    : _FeedBody(
+                        controller: controller,
+                        scrollController:
+                            _scrollControllers[controller.source]!,
+                        storageKey: _offsetKey,
+                        leadingSlivers: [
+                          SliverAppBar(
+                            primary: false,
+                            floating: true,
+                            snap: true,
+                            title: InkWell(
+                              onTap: _returnToTop,
+                              child: const Text('Mixsocial'),
+                            ),
+                            actions: [
+                              IconButton(
+                                tooltip: '打开帖子链接',
+                                onPressed: () => _openContentLink(),
+                                icon: const Icon(Icons.add_link),
+                              ),
+                              IconButton(
+                                tooltip: '我的关注',
+                                onPressed: _openFollowingHub,
+                                icon: const Icon(Icons.people_alt_outlined),
+                              ),
+                              IconButton(
+                                tooltip: '贴吧目录',
+                                onPressed: _openForumHub,
+                                icon: const Icon(Icons.forum_outlined),
+                              ),
+                              IconButton(
+                                tooltip: controller.layout == FeedLayout.masonry
+                                    ? '切换为列表'
+                                    : '切换为双列',
+                                onPressed: controller.toggleLayout,
+                                icon: Icon(
+                                  controller.layout == FeedLayout.masonry
+                                      ? Icons.view_agenda_outlined
+                                      : Icons.grid_view_outlined,
+                                ),
+                              ),
+                            ],
+                          ),
+                          PinnedHeaderSliver(
+                            child: Material(
+                              color: Theme.of(context).scaffoldBackgroundColor,
+                              child: Column(
+                                children: [
+                                  _SourceSelector(
+                                    selected: controller.source,
+                                    onSelected: _selectSource,
+                                  ),
+                                  _ChannelSelector(
+                                    selected: controller.channel,
+                                    onSelected: _selectChannel,
+                                  ),
+                                  if (controller.channel ==
+                                      FeedChannel.following)
+                                    _FollowingModeBar(
+                                      controller: controller,
+                                      onSelected: _selectFollowingMode,
+                                    ),
+                                  SizedBox(
+                                    height: 2,
+                                    child: controller.loading
+                                        ? const LinearProgressIndicator(
+                                            minHeight: 2,
+                                          )
+                                        : null,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          if (controller.source == SourceId.all ||
+                              controller.source == SourceId.tieba)
+                            SliverToBoxAdapter(
+                              child: _ForumShortcuts(
+                                pinned: _pinnedForums,
+                                recent: _recentForums,
+                                blocked: controller.blockedForums,
+                                onOpen: _openForum,
+                                onManage: _openForumHub,
+                              ),
+                            ),
+                        ],
+                        onOpen: _openItem,
+                        onOpenMedia: _openItemMedia,
+                        onAuthorTap: _openProfile,
+                        onForumTap: _openForum,
+                        onBlockForum: _blockForum,
+                        onAuthorActions: _authorActions,
+                        onOpenLogin: _openSourceLogin,
+                      ),
+              ),
+            ),
+      _destination != 1
+          ? const SizedBox.shrink()
+          : _SearchPage(
+              controller: controller,
+              textController: _searchTextController,
+              scrollController: _searchScrollController,
+              onSearch: _submitSearch,
+              onSourceSelected: _selectSearchSource,
+              history: _searchHistory[controller.source] ?? const <String>[],
+              onRemoveHistory: _removeSearchHistory,
+              onClearHistory: _clearSearchHistory,
+              onOpen: _openItem,
+              onOpenMedia: _openItemMedia,
+              onAuthorTap: _openProfile,
+              onForumTap: _openForum,
+              onBlockForum: _blockForum,
+              onAuthorActions: _authorActions,
+              onXhsFilters: _openXhsFilters,
+              onOpenLogin: _openSourceLogin,
+            ),
       AccountScreen(controller: controller),
     ];
     final content = IndexedStack(index: _destination, children: destinations);
@@ -569,47 +811,19 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
         }
       },
       child: Scaffold(
-        appBar: _destination == 2
-            ? null
-            : AppBar(
-                title: Text(_destination == 0 ? 'Mixsocial' : '搜索'),
-                actions: _destination == 0
-                    ? <Widget>[
-                        IconButton(
-                          tooltip: '打开帖子链接',
-                          onPressed: () => _openContentLink(),
-                          icon: const Icon(Icons.add_link),
-                        ),
-                        IconButton(
-                          tooltip: '贴吧目录',
-                          onPressed: () => Navigator.push<void>(
-                            context,
-                            MaterialPageRoute<void>(
-                              builder: (_) =>
-                                  ForumHubScreen(controller: controller),
-                            ),
-                          ),
-                          icon: const Icon(Icons.forum_outlined),
-                        ),
-                        IconButton(
-                          tooltip: controller.layout == FeedLayout.masonry
-                              ? '切换为列表'
-                              : '切换为双列',
-                          onPressed: controller.toggleLayout,
-                          icon: Icon(
-                            controller.layout == FeedLayout.masonry
-                                ? Icons.view_agenda_outlined
-                                : Icons.grid_view_outlined,
-                          ),
-                        ),
-                      ]
-                    : null,
-              ),
+        appBar: _destination == 1 ? AppBar(title: const Text('搜索')) : null,
+        floatingActionButton: _destination == 0 && _showBackToTop
+            ? FloatingActionButton.small(
+                tooltip: '回到顶部',
+                onPressed: _returnToTop,
+                child: const Icon(Icons.vertical_align_top),
+              )
+            : null,
         body: useNavigationRail
             ? Row(
                 children: <Widget>[
                   SafeArea(
-                    top: _destination == 2,
+                    top: _destination != 1,
                     child: NavigationRail(
                       extended: extendNavigationRail,
                       labelType: extendNavigationRail
@@ -683,11 +897,13 @@ class _SearchPage extends StatelessWidget {
     required this.onRemoveHistory,
     required this.onClearHistory,
     required this.onOpen,
+    this.onOpenMedia,
     required this.onAuthorTap,
     required this.onForumTap,
     required this.onBlockForum,
     required this.onAuthorActions,
     required this.onXhsFilters,
+    required this.onOpenLogin,
   });
 
   final MixsocialController controller;
@@ -699,11 +915,13 @@ class _SearchPage extends StatelessWidget {
   final ValueChanged<String> onRemoveHistory;
   final VoidCallback onClearHistory;
   final ValueChanged<FeedItem> onOpen;
+  final void Function(FeedItem item, MediaItem media, int index)? onOpenMedia;
   final ValueChanged<Author> onAuthorTap;
   final ValueChanged<String> onForumTap;
   final ValueChanged<FeedItem> onBlockForum;
   final ValueChanged<FeedItem> onAuthorActions;
   final VoidCallback onXhsFilters;
+  final ValueChanged<SourceId> onOpenLogin;
 
   @override
   Widget build(BuildContext context) {
@@ -772,10 +990,12 @@ class _SearchPage extends StatelessWidget {
                   scrollController: scrollController,
                   storageKey: 'search-results',
                   onOpen: onOpen,
+                  onOpenMedia: onOpenMedia,
                   onAuthorTap: onAuthorTap,
                   onForumTap: onForumTap,
                   onBlockForum: onBlockForum,
                   onAuthorActions: onAuthorActions,
+                  onOpenLogin: onOpenLogin,
                 ),
         ),
       ],
@@ -1083,9 +1303,135 @@ class _ChannelSelector extends StatelessWidget {
   }
 }
 
-class FeedSourceStatusBar extends StatelessWidget {
-  const FeedSourceStatusBar({super.key, required this.controller});
+class _FollowingModeBar extends StatelessWidget {
+  const _FollowingModeBar({required this.controller, required this.onSelected});
+
   final MixsocialController controller;
+  final ValueChanged<TiebaFollowingMode> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final showTiebaToggle =
+        controller.source == SourceId.tieba ||
+        controller.source == SourceId.all;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: <Widget>[
+            if (showTiebaToggle) ...<Widget>[
+              ChoiceChip(
+                key: const Key('tieba-following-mode-forums'),
+                label: const Text('关注的吧'),
+                selected:
+                    controller.tiebaFollowingMode == TiebaFollowingMode.forums,
+                visualDensity: VisualDensity.compact,
+                onSelected: (_) => onSelected(TiebaFollowingMode.forums),
+              ),
+              const SizedBox(width: 8),
+              ChoiceChip(
+                key: const Key('tieba-following-mode-authors'),
+                label: const Text('关注的吧友'),
+                selected:
+                    controller.tiebaFollowingMode == TiebaFollowingMode.authors,
+                visualDensity: VisualDensity.compact,
+                onSelected: (_) => onSelected(TiebaFollowingMode.authors),
+              ),
+            ] else
+              Text(
+                '当前显示${controller.source.label}已关注动态',
+                style: Theme.of(context).textTheme.labelMedium?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            const SizedBox(width: 12),
+            TextButton.icon(
+              key: const Key('open-following-hub-inline'),
+              onPressed: () => Navigator.push<void>(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => FollowingHubScreen(
+                    controller: controller,
+                    initialTab:
+                        showTiebaToggle &&
+                            controller.tiebaFollowingMode ==
+                                TiebaFollowingMode.forums &&
+                            controller.source == SourceId.tieba
+                        ? 1
+                        : 0,
+                  ),
+                ),
+              ),
+              icon: const Icon(Icons.people_alt_outlined, size: 17),
+              label: const Text('管理关注'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ForumShortcuts extends StatelessWidget {
+  const _ForumShortcuts({
+    required this.pinned,
+    required this.recent,
+    required this.blocked,
+    required this.onOpen,
+    required this.onManage,
+  });
+  final List<String> pinned;
+  final List<String> recent;
+  final Set<String> blocked;
+  final ValueChanged<String> onOpen;
+  final VoidCallback onManage;
+
+  @override
+  Widget build(BuildContext context) {
+    final names = {
+      ...pinned,
+      ...recent,
+    }.where((name) => !blocked.contains(name)).take(12).toList();
+    if (names.isEmpty) return const SizedBox.shrink();
+    return SingleChildScrollView(
+      key: const Key('forum-shortcuts'),
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      child: Row(
+        children: [
+          Text('常逛', style: Theme.of(context).textTheme.labelMedium),
+          const SizedBox(width: 8),
+          for (final name in names)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: ActionChip(
+                key: ValueKey('forum-shortcut-$name'),
+                avatar: Icon(
+                  pinned.contains(name)
+                      ? Icons.push_pin_outlined
+                      : Icons.forum_outlined,
+                  size: 16,
+                ),
+                label: Text('$name吧'),
+                onPressed: () => onOpen(name),
+              ),
+            ),
+          TextButton(onPressed: onManage, child: const Text('全部贴吧')),
+        ],
+      ),
+    );
+  }
+}
+
+class FeedSourceStatusBar extends StatelessWidget {
+  const FeedSourceStatusBar({
+    super.key,
+    required this.controller,
+    required this.onOpenLogin,
+  });
+  final MixsocialController controller;
+  final ValueChanged<SourceId> onOpenLogin;
   @override
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
@@ -1101,16 +1447,20 @@ class FeedSourceStatusBar extends StatelessWidget {
               child: Tooltip(
                 message: controller.sourceErrors[id] ?? id.label,
                 child: InkWell(
-                  onTap:
-                      !controller.loading &&
-                          controller.sourceErrors.containsKey(id)
-                      ? () => controller.retrySource(id)
+                  onTap: !controller.loading
+                      ? controller.sourceErrors.containsKey(id)
+                          ? controller.sourceErrors[id]!.contains('登录')
+                              ? () => onOpenLogin(id)
+                              : () => controller.retrySource(id)
+                          : null
                       : null,
                   child: Padding(
                     padding: const EdgeInsets.symmetric(vertical: 6),
                     child: Text(
                       '${id.label} ${controller.sourceErrors.containsKey(id)
-                          ? '重试 ↻'
+                          ? controller.sourceErrors[id]!.contains('登录')
+                              ? '登录 ↗'
+                              : '重试 ↻'
                           : controller.sourceLoading.contains(id)
                           ? '加载中'
                           : controller.loading
@@ -1138,24 +1488,36 @@ class _FeedBody extends StatelessWidget {
     required this.controller,
     required this.scrollController,
     required this.onOpen,
+    this.onOpenMedia,
     required this.onAuthorTap,
     required this.onForumTap,
     required this.onBlockForum,
     required this.onAuthorActions,
+    required this.onOpenLogin,
     this.storageKey,
+    this.leadingSlivers = const [],
   });
 
   final MixsocialController controller;
   final ScrollController scrollController;
   final ValueChanged<FeedItem> onOpen;
+  final void Function(FeedItem item, MediaItem media, int index)? onOpenMedia;
   final ValueChanged<Author> onAuthorTap;
   final ValueChanged<String> onForumTap;
   final ValueChanged<FeedItem> onBlockForum;
   final ValueChanged<FeedItem> onAuthorActions;
+  final ValueChanged<SourceId> onOpenLogin;
   final String? storageKey;
+  final List<Widget> leadingSlivers;
 
   @override
   Widget build(BuildContext context) {
+    final failedEntry = controller.sourceErrors.entries.firstOrNull;
+    final singleSourceFailure =
+        controller.source != SourceId.all ? controller.source : failedEntry?.key;
+    final needsLogin =
+        (failedEntry?.value ?? controller.error ?? '').contains('登录') &&
+        singleSourceFailure != null;
     return DeliberateRefreshIndicator(
       controller: scrollController,
       enabled: !controller.loading,
@@ -1166,7 +1528,9 @@ class _FeedBody extends StatelessWidget {
         ),
         controller: scrollController,
         physics: const AlwaysScrollableScrollPhysics(),
+        scrollCacheExtent: const ScrollCacheExtent.pixels(480),
         slivers: <Widget>[
+          ...leadingSlivers,
           if (controller.error != null && controller.items.isNotEmpty)
             SliverToBoxAdapter(
               child: _ErrorNotice(
@@ -1177,7 +1541,10 @@ class _FeedBody extends StatelessWidget {
           if (controller.source == SourceId.all ||
               controller.sourceErrors.isNotEmpty)
             SliverToBoxAdapter(
-              child: FeedSourceStatusBar(controller: controller),
+              child: FeedSourceStatusBar(
+                controller: controller,
+                onOpenLogin: onOpenLogin,
+              ),
             ),
           if (controller.notices.isNotEmpty)
             SliverToBoxAdapter(child: _Notices(messages: controller.notices)),
@@ -1194,8 +1561,36 @@ class _FeedBody extends StatelessWidget {
                 iconColor: Theme.of(context).colorScheme.error,
                 title: '内容加载失败',
                 message: controller.error!,
-                actionLabel: '重新加载',
-                onAction: controller.refresh,
+                actionLabel: needsLogin
+                    ? '打开${singleSourceFailure.label}登录'
+                    : '重新加载',
+                actionIcon: needsLogin
+                    ? Icons.login_rounded
+                    : Icons.refresh_rounded,
+                onAction: needsLogin
+                    ? () => onOpenLogin(singleSourceFailure)
+                    : controller.refresh,
+              ),
+            )
+          else if (controller.items.isEmpty && failedEntry != null)
+            SliverFillRemaining(
+              hasScrollBody: false,
+              child: AppStateView(
+                icon: Icons.cloud_off_outlined,
+                iconColor: Theme.of(context).colorScheme.error,
+                title: '内容尚未完整加载',
+                message: controller.sourceErrors.entries
+                    .map((entry) => '${entry.key.label}：${entry.value}')
+                    .join('\n'),
+                actionLabel: needsLogin
+                    ? '处理${failedEntry.key.label}加载问题'
+                    : '重试${failedEntry.key.label}',
+                actionIcon: needsLogin
+                    ? Icons.login_rounded
+                    : Icons.refresh_rounded,
+                onAction: needsLogin
+                    ? () => onOpenLogin(failedEntry.key)
+                    : () => controller.retrySource(failedEntry.key),
               ),
             )
           else if (controller.items.isEmpty)
@@ -1225,30 +1620,28 @@ class _FeedBody extends StatelessWidget {
                     mainAxisSpacing: 10,
                     crossAxisSpacing: 10,
                     childCount: controller.items.length,
-                    itemBuilder: (BuildContext context, int index) =>
-                        MasonryFeedCard(
-                          item: controller.items[index],
-                          onTap: () => onOpen(controller.items[index]),
-                          density: controller.density,
-                          onAuthorTap:
-                              controller.supportsProfile(
-                                    controller.items[index].ref.source,
-                                  ) &&
-                                  controller
-                                      .items[index]
-                                      .author
-                                      .ref
-                                      .id
-                                      .isNotEmpty
-                              ? () =>
-                                    onAuthorTap(controller.items[index].author)
-                              : null,
-                          onForumTap: onForumTap,
-                          onBlockForum: () =>
-                              onBlockForum(controller.items[index]),
-                          onAuthorActions: () =>
-                              onAuthorActions(controller.items[index]),
-                        ),
+                    itemBuilder: (BuildContext context, int index) {
+                      final item = controller.items[index];
+                      return MasonryFeedCard(
+                        key: ValueKey(item.key),
+                        item: item,
+                        isRead: controller.isRead(item),
+                        onTap: () => onOpen(item),
+                        onOpenMedia: onOpenMedia == null
+                            ? null
+                            : (media, mediaIndex) =>
+                                  onOpenMedia!(item, media, mediaIndex),
+                        density: controller.density,
+                        onAuthorTap:
+                            controller.supportsProfile(item.ref.source) &&
+                                item.author.ref.id.isNotEmpty
+                            ? () => onAuthorTap(item.author)
+                            : null,
+                        onForumTap: onForumTap,
+                        onBlockForum: () => onBlockForum(item),
+                        onAuthorActions: () => onAuthorActions(item),
+                      );
+                    },
                   );
                 },
               ),
@@ -1257,41 +1650,40 @@ class _FeedBody extends StatelessWidget {
             SliverPadding(
               padding: const EdgeInsets.fromLTRB(10, 2, 10, 24),
               sliver: SliverList(
-                delegate: SliverChildBuilderDelegate(
-                  (BuildContext context, int index) => Align(
+                delegate: SliverChildBuilderDelegate((
+                  BuildContext context,
+                  int index,
+                ) {
+                  final item = controller.items[index];
+                  return Align(
+                    key: ValueKey(item.key),
                     alignment: Alignment.topCenter,
                     child: ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 820),
                       child: Padding(
                         padding: const EdgeInsets.only(bottom: 10),
                         child: ListFeedCard(
-                          item: controller.items[index],
-                          onTap: () => onOpen(controller.items[index]),
+                          item: item,
+                          isRead: controller.isRead(item),
+                          onTap: () => onOpen(item),
+                          onOpenMedia: onOpenMedia == null
+                              ? null
+                              : (media, mediaIdx) =>
+                                    onOpenMedia!(item, media, mediaIdx),
                           density: controller.density,
                           onAuthorTap:
-                              controller.supportsProfile(
-                                    controller.items[index].ref.source,
-                                  ) &&
-                                  controller
-                                      .items[index]
-                                      .author
-                                      .ref
-                                      .id
-                                      .isNotEmpty
-                              ? () =>
-                                    onAuthorTap(controller.items[index].author)
+                              controller.supportsProfile(item.ref.source) &&
+                                  item.author.ref.id.isNotEmpty
+                              ? () => onAuthorTap(item.author)
                               : null,
                           onForumTap: onForumTap,
-                          onBlockForum: () =>
-                              onBlockForum(controller.items[index]),
-                          onAuthorActions: () =>
-                              onAuthorActions(controller.items[index]),
+                          onBlockForum: () => onBlockForum(item),
+                          onAuthorActions: () => onAuthorActions(item),
                         ),
                       ),
                     ),
-                  ),
-                  childCount: controller.items.length,
-                ),
+                  );
+                }, childCount: controller.items.length),
               ),
             ),
           if (controller.loadingMore)
@@ -1311,6 +1703,26 @@ class _FeedBody extends StatelessWidget {
               child: _ErrorNotice(
                 message: controller.paginationError!,
                 onRetry: controller.loadMore,
+              ),
+            )
+          else if (controller.readingRestoredFeed)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                child: Column(
+                  children: [
+                    const Text('已读完上次保留的内容'),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        scrollController.jumpTo(0);
+                        await controller.manualRefresh();
+                      },
+                      icon: const Icon(Icons.refresh),
+                      label: const Text('刷新获取新内容'),
+                    ),
+                  ],
+                ),
               ),
             )
           else if (controller.items.isNotEmpty && !controller.hasMore)
@@ -1352,6 +1764,8 @@ class MasonryFeedCard extends StatelessWidget {
     super.key,
     required this.item,
     required this.onTap,
+    this.onOpenMedia,
+    this.isRead = false,
     this.density = FeedDensity.standard,
     this.onAuthorTap,
     this.onForumTap,
@@ -1361,6 +1775,8 @@ class MasonryFeedCard extends StatelessWidget {
 
   final FeedItem item;
   final VoidCallback onTap;
+  final void Function(MediaItem selected, int index)? onOpenMedia;
+  final bool isRead;
   final FeedDensity density;
   final VoidCallback? onAuthorTap;
   final ValueChanged<String>? onForumTap;
@@ -1370,6 +1786,7 @@ class MasonryFeedCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final title = item.title.isNotEmpty ? item.title : item.summary;
+    final colors = Theme.of(context).colorScheme;
     return Card(
       key: Key('masonry-${item.ref.source.id}-${item.ref.id}'),
       child: InkWell(
@@ -1379,7 +1796,12 @@ class MasonryFeedCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
             if (item.media.isNotEmpty)
-              FeedMediaPreview(item: item)
+              FeedMediaPreview(
+                item: item,
+                onTap: item.media.first.kind == 'image' && onOpenMedia != null
+                    ? () => onOpenMedia!(item.media.first, 0)
+                    : null,
+              )
             else
               Padding(
                 padding: const EdgeInsets.fromLTRB(10, 10, 10, 0),
@@ -1401,6 +1823,9 @@ class MasonryFeedCard extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.titleSmall?.copyWith(
                       fontWeight: FontWeight.w700,
+                      color: isRead
+                          ? colors.onSurfaceVariant
+                          : colors.onSurface,
                     ),
                   ),
                   if (item.forumName.isNotEmpty) ...<Widget>[
@@ -1488,6 +1913,8 @@ class ListFeedCard extends StatelessWidget {
     super.key,
     required this.item,
     required this.onTap,
+    this.onOpenMedia,
+    this.isRead = false,
     this.density = FeedDensity.standard,
     this.onAuthorTap,
     this.onForumTap,
@@ -1497,6 +1924,8 @@ class ListFeedCard extends StatelessWidget {
 
   final FeedItem item;
   final VoidCallback onTap;
+  final void Function(MediaItem selected, int index)? onOpenMedia;
+  final bool isRead;
   final FeedDensity density;
   final VoidCallback? onAuthorTap;
   final ValueChanged<String>? onForumTap;
@@ -1507,6 +1936,9 @@ class ListFeedCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final title = item.title.isNotEmpty ? item.title : item.summary;
     final hasMedia = item.media.isNotEmpty;
+    final imageItems = item.media.where((m) => m.kind != 'video').toList();
+    final showMultiImageGrid = imageItems.length >= 2;
+    final colors = Theme.of(context).colorScheme;
     return Card(
       key: Key('list-${item.ref.source.id}-${item.ref.id}'),
       child: InkWell(
@@ -1587,7 +2019,12 @@ class ListFeedCard extends StatelessWidget {
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: Theme.of(context).textTheme.titleMedium
-                              ?.copyWith(fontWeight: FontWeight.w700),
+                              ?.copyWith(
+                                fontWeight: FontWeight.w700,
+                                color: isRead
+                                    ? colors.onSurfaceVariant
+                                    : colors.onSurface,
+                              ),
                         ),
                         if (item.summary.isNotEmpty &&
                             item.summary != title) ...<Widget>[
@@ -1596,8 +2033,10 @@ class ListFeedCard extends StatelessWidget {
                             item.summary,
                             maxLines: switch (density) {
                               FeedDensity.compact => 2,
-                              FeedDensity.standard => hasMedia ? 3 : 4,
-                              FeedDensity.comfortable => hasMedia ? 4 : 6,
+                              FeedDensity.standard =>
+                                hasMedia && !showMultiImageGrid ? 3 : 4,
+                              FeedDensity.comfortable =>
+                                hasMedia && !showMultiImageGrid ? 4 : 6,
                             },
                             overflow: TextOverflow.ellipsis,
                             style: Theme.of(context).textTheme.bodyMedium
@@ -1612,20 +2051,35 @@ class ListFeedCard extends StatelessWidget {
                       ],
                     ),
                   ),
-                  if (hasMedia) ...<Widget>[
+                  if (hasMedia && !showMultiImageGrid) ...<Widget>[
                     const SizedBox(width: 12),
                     SizedBox(
-                      width: 104,
+                      width: 108,
                       height: 92,
                       child: FeedMediaPreview(
                         item: item,
                         borderRadius: BorderRadius.circular(10),
                         maxDimension: 480,
+                        showSourceBadge: false,
+                        onTap:
+                            onOpenMedia != null &&
+                                item.media.first.kind == 'image'
+                            ? () => onOpenMedia!(imageItems.first, 0)
+                            : null,
                       ),
                     ),
                   ],
                 ],
               ),
+              if (showMultiImageGrid) ...<Widget>[
+                const SizedBox(height: 10),
+                FeedMediaGridStrip(
+                  media: imageItems,
+                  source: item.ref.source,
+                  onOpenMedia: onOpenMedia,
+                  height: density == FeedDensity.compact ? 94 : 112,
+                ),
+              ],
               const SizedBox(height: 12),
               Row(
                 children: <Widget>[

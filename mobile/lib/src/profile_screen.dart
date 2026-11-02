@@ -8,7 +8,6 @@ import 'detail_screen.dart';
 import 'feed_widgets.dart';
 import 'models.dart';
 import 'relationship_actions.dart';
-import 'network_media.dart';
 import 'official_page_screen.dart';
 import 'source_diagnostics.dart';
 
@@ -195,7 +194,22 @@ class _ProfileScreenState extends State<ProfileScreen> {
     final value = !_following;
     setState(() => _working = true);
     try {
-      final warning = await widget.controller.follow(widget.author.ref, value);
+      final resolvedAuthor = _profile == null
+          ? widget.author
+          : Author(
+              ref: _profile!.ref,
+              id: _profile!.ref.id,
+              name: _profile!.name,
+              avatar: _profile!.avatar,
+              avatarUrls: _profile!.avatarUrls,
+              description: _profile!.description,
+              following: value,
+            );
+      final warning = await widget.controller.follow(
+        widget.author.ref,
+        value,
+        author: resolvedAuthor,
+      );
       if (mounted) {
         setState(() => _following = value);
         _message(warning ?? (value ? '已关注' : '已取消关注'));
@@ -208,7 +222,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Future<void> _open(FeedItem item) async {
-    await widget.controller.recordHistory(item);
+    unawaited(widget.controller.recordHistory(item).catchError((Object _) {}));
     if (!mounted) return;
     await Navigator.push<void>(
       context,
@@ -321,6 +335,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
                     child: widget.author.ref.source == SourceId.tieba
                         ? const Text('公开帖子动态（主题与回复所在帖子）')
+                        : widget.author.ref.source == SourceId.zhihu
+                        ? const Text('公开回答动态')
                         : SegmentedButton<ProfileSection>(
                             segments: ProfileSection.values
                                 .map(
@@ -377,7 +393,16 @@ class _ProfileScreenState extends State<ProfileScreen> {
                         constraints: const BoxConstraints(maxWidth: 920),
                         child: _ProfileNoteCard(
                           item: item,
+                          isRead: widget.controller.isRead(item),
                           onTap: () => unawaited(_open(item)),
+                          onImage: item.media.firstOrNull?.kind == 'image'
+                              ? () => openMediaPreview(
+                                  context,
+                                  source: item.ref.source,
+                                  media: item.media.first,
+                                  images: item.media,
+                                )
+                              : null,
                         ),
                       ),
                     );
@@ -508,10 +533,17 @@ class _ProfileHeader extends StatelessWidget {
 }
 
 class _ProfileNoteCard extends StatelessWidget {
-  const _ProfileNoteCard({required this.item, required this.onTap});
+  const _ProfileNoteCard({
+    required this.item,
+    required this.onTap,
+    this.onImage,
+    this.isRead = false,
+  });
 
   final FeedItem item;
   final VoidCallback onTap;
+  final VoidCallback? onImage;
+  final bool isRead;
 
   @override
   Widget build(BuildContext context) {
@@ -540,13 +572,11 @@ class _ProfileNoteCard extends StatelessWidget {
                               : Icons.image_outlined,
                         ),
                       )
-                    : SourceNetworkImage(
-                        url: cover,
-                        source: item.ref.source,
-                        fit: BoxFit.cover,
+                    : FeedMediaPreview(
+                        item: item,
+                        onTap: onImage,
+                        showSourceBadge: false,
                         maxDimension: 480,
-                        errorBuilder: (_, _, _) =>
-                            const Icon(Icons.broken_image_outlined),
                       ),
               ),
               Expanded(
@@ -559,7 +589,11 @@ class _ProfileNoteCard extends StatelessWidget {
                         item.title.isEmpty ? item.summary : item.title,
                         maxLines: 3,
                         overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.titleSmall,
+                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                          color: isRead
+                              ? Theme.of(context).colorScheme.onSurfaceVariant
+                              : null,
+                        ),
                       ),
                       const Spacer(),
                       Row(

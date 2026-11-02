@@ -25,6 +25,16 @@ class SearchNavigationRequest {
   final String query;
 }
 
+enum TiebaFollowingMode {
+  forums('forums', '关注的吧'),
+  authors('authors', '关注的吧友');
+
+  const TiebaFollowingMode(this.id, this.label);
+
+  final String id;
+  final String label;
+}
+
 class MixsocialController extends ChangeNotifier {
   MixsocialController({
     required this.xhs,
@@ -32,7 +42,7 @@ class MixsocialController extends ChangeNotifier {
     ZhihuSource? zhihu,
     required this.settings,
     this.refreshWaitLimit = const Duration(seconds: 2),
-    this.initialWaitLimit = const Duration(seconds: 4),
+    this.initialWaitLimit = const Duration(seconds: 6),
   }) : zhihu = zhihu ?? ZhihuSource.unavailable();
 
   final XhsWebSource xhs;
@@ -44,6 +54,7 @@ class MixsocialController extends ChangeNotifier {
 
   SourceId source = SourceId.all;
   FeedChannel channel = FeedChannel.recommend;
+  TiebaFollowingMode tiebaFollowingMode = TiebaFollowingMode.forums;
   FeedLayout layout = FeedLayout.masonry;
   List<FeedItem> items = const <FeedItem>[];
   List<String> notices = const <String>[];
@@ -78,18 +89,25 @@ class MixsocialController extends ChangeNotifier {
   XhsSearchFilters _sessionFilters = const XhsSearchFilters();
   String? _homeSession;
   String? _searchSession;
+  String? _restoredFeedKey;
+  bool get readingRestoredFeed =>
+      _restoredFeedKey == sessionKey && items.isNotEmpty;
   SourceId _homeSource = SourceId.all;
   FeedChannel _homeChannel = FeedChannel.recommend;
 
   String get sessionKey => jsonEncode([
     source.id,
     channel.id,
+    channel == FeedChannel.following &&
+            (source == SourceId.tieba || source == SourceId.all)
+        ? tiebaFollowingMode.id
+        : '',
     searchQuery,
     searchQuery.isEmpty ? '' : _filterKey,
   ]);
 
   void _rememberSession() {
-    if (items.isEmpty) return;
+    if (items.isEmpty && sourceErrors.isEmpty && error == null) return;
     final key = sessionKey;
     _sessions.remove(key);
     _sessions[key] = _FeedSession(
@@ -102,7 +120,10 @@ class MixsocialController extends ChangeNotifier {
       Map.of(_nextCursors),
       Set.of(_moreSources),
       paginationError,
+      error,
+      Map.of(sourceErrors),
       _sessionFilters,
+      tiebaFollowingMode,
     );
     while (_sessions.length > 16) {
       _sessions.remove(_sessions.keys.first);
@@ -115,6 +136,7 @@ class MixsocialController extends ChangeNotifier {
     _invalidateContent(clearItems: true);
     source = saved.source;
     channel = saved.channel;
+    tiebaFollowingMode = saved.followingMode;
     searchQuery = saved.query;
     layout = saved.layout;
     items = prepareItems(saved.items);
@@ -122,6 +144,8 @@ class MixsocialController extends ChangeNotifier {
     _nextCursors = Map.of(saved.cursors);
     _moreSources = Set.of(saved.more);
     paginationError = saved.paginationError;
+    error = saved.error;
+    sourceErrors.addAll(saved.sourceErrors);
     if (saved.query.isNotEmpty) {
       _sessionFilters = saved.filters;
       xhs.setSearchFilters(saved.filters);
@@ -154,16 +178,24 @@ class MixsocialController extends ChangeNotifier {
   Future<void> retrySource(SourceId id) async {
     if (loading || sourceLoading.contains(id)) return;
     final version = _requestVersion;
+    final waitLimit = _sourceWaitLimit(id, refreshWaitLimit);
     sourceLoading.add(id);
     sourceErrors.remove(id);
     notifyListeners();
     try {
       final target = _source(id);
+      final initialCursor =
+          searchQuery.isEmpty &&
+              channel == FeedChannel.following &&
+              id == SourceId.tieba &&
+              tiebaFollowingMode == TiebaFollowingMode.authors
+          ? 'authors'
+          : '';
       final page =
           await (searchQuery.isEmpty
-                  ? target.browse(channel)
+                  ? _browseSource(target, channel, initialCursor)
                   : target.search(searchQuery))
-              .timeout(refreshWaitLimit);
+              .timeout(waitLimit);
       if (version != _requestVersion) return;
       final seen = items.map((item) => item.key).toSet();
       items = [
@@ -174,7 +206,7 @@ class MixsocialController extends ChangeNotifier {
       error = null;
     } catch (failure) {
       if (version == _requestVersion) {
-        sourceErrors[id] = _readFailure(failure, refreshWaitLimit);
+        sourceErrors[id] = _readFailure(failure, waitLimit);
       }
     } finally {
       if (version == _requestVersion) {
@@ -188,6 +220,13 @@ class MixsocialController extends ChangeNotifier {
 
   Future<void> accountChanged(SourceId id) async {
     _requestVersion++;
+    // All reads from the previous request version are now ignored, including
+    // their finally blocks. Release their UI flags here so retry stays usable.
+    sourceLoading.clear();
+    sourceErrors.remove(id);
+    error = null;
+    paginationError = null;
+    _restoredFeedKey = null;
     _followAccountGeneration[id] = (_followAccountGeneration[id] ?? 0) + 1;
     if (id == SourceId.tieba) _confirmedForums.clear();
     _confirmedFollowing.removeWhere((key, _) => key.startsWith('${id.id}:'));
@@ -264,9 +303,6 @@ class MixsocialController extends ChangeNotifier {
     controller._confirmedFollowing.addAll(restored[11] as Map<String, bool>);
     final cached = restored[9] as List<FeedItem>;
     controller.items = controller.prepareItems(cached);
-    if (controller.items.isNotEmpty) {
-      controller.notices = const <String>['已恢复上次内容，正在后台更新'];
-    }
     await controller._loadMixPreferences();
     return controller;
   }
@@ -290,6 +326,27 @@ class MixsocialController extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> loadInitialFeed() async {
+    final version = _requestVersion;
+    final key = sessionKey;
+    if (items.isNotEmpty && searchQuery.isEmpty) {
+      var offset = 0.0;
+      try {
+        final offsets = await settings.feedSessionOffsets();
+        offset = offsets['home:$key'] ?? await settings.scrollOffsetFor(source);
+      } catch (_) {
+        // A missing position must not prevent normal startup refresh.
+      }
+      if (version != _requestVersion || key != sessionKey) return;
+      if (offset > 0) {
+        _restoredFeedKey = key;
+        notifyListeners();
+        return;
+      }
+    }
+    await refresh();
+  }
+
   Future<void> manualRefresh() => refresh(
     clearItems: true,
     restoreCacheOnFailure: false,
@@ -302,6 +359,7 @@ class MixsocialController extends ChangeNotifier {
     Duration? waitLimit,
   }) async {
     final requestVersion = ++_requestVersion;
+    if (_restoredFeedKey == sessionKey) _restoredFeedKey = null;
     final selectedSource = source;
     final selectedChannel = channel;
     final query = searchQuery;
@@ -378,7 +436,7 @@ class MixsocialController extends ChangeNotifier {
           // error screen.
         }
       }
-      if (items.isEmpty && notices.isEmpty) {
+      if (items.isEmpty && notices.isEmpty && batch.failures.isEmpty) {
         notices = const <String>['当前频道没有内容'];
       }
     } catch (failure) {
@@ -481,6 +539,72 @@ class MixsocialController extends ChangeNotifier {
       ? '读取超时，点按重试（等待上限 ${limit.inMilliseconds / 1000} 秒）'
       : SourceFailure.from(error).message;
 
+  // A WebView refresh may need to navigate and hydrate a new document. Giving
+  // retries less time than the first read makes a healthy source fail forever.
+  Duration _sourceWaitLimit(SourceId id, Duration requested) =>
+      id == SourceId.xhs && requested < initialWaitLimit
+      ? initialWaitLimit
+      : requested;
+
+  Future<FeedPage> _browseSource(
+    FeedSource target,
+    FeedChannel selectedChannel,
+    String cursor,
+  ) async {
+    if (target.id == SourceId.xhs && selectedChannel == FeedChannel.following) {
+      if (cursor.startsWith('local-xhs:')) {
+        return _browseXhsFollowedAuthors(cursor);
+      }
+      try {
+        return await target.browse(selectedChannel, cursor: cursor);
+      } catch (error) {
+        if (error.toString().contains('没有可用的关注频道入口')) {
+          final fallback = await _browseXhsFollowedAuthors('local-xhs:0');
+          if (fallback.items.isNotEmpty || fallback.notices.isNotEmpty) {
+            return fallback;
+          }
+        }
+        rethrow;
+      }
+    }
+    return target.browse(selectedChannel, cursor: cursor);
+  }
+
+  Future<FeedPage> _browseXhsFollowedAuthors(String cursor) async {
+    final authors = await localFollowedAuthors(sourceFilter: SourceId.xhs);
+    if (authors.isEmpty) {
+      throw StateError('当前小红书网页没有可用的关注频道入口；关注小红书作者后可在此聚合其最新笔记');
+    }
+    var offset = 0;
+    if (cursor.startsWith('local-xhs:')) {
+      offset = int.tryParse(cursor.substring('local-xhs:'.length)) ?? 0;
+    }
+    if (offset < 0 || offset >= authors.length) offset = 0;
+    const batchSize = 3;
+    final end = (offset + batchSize).clamp(0, authors.length);
+    final batch = authors.sublist(offset, end);
+    final collected = <FeedItem>[];
+    final seen = <String>{};
+    for (final author in batch) {
+      try {
+        final prof = await profile(author.ref);
+        for (final item in prof.items) {
+          if (seen.add(item.key)) {
+            collected.add(
+              item.copyWith(author: item.author.copyWith(following: true)),
+            );
+          }
+        }
+      } catch (_) {}
+    }
+    return FeedPage(
+      items: collected,
+      hasMore: end < authors.length,
+      nextCursor: end < authors.length ? 'local-xhs:$end' : '',
+      notices: <String>['小红书网页未提供关注入口，已聚合本机关注的 ${authors.length} 位小红书作者笔记'],
+    );
+  }
+
   Future<_PageBatch> _loadPages({
     required SourceId selectedSource,
     required FeedChannel selectedChannel,
@@ -503,13 +627,21 @@ class MixsocialController extends ChangeNotifier {
     final results = await Future.wait<_PageResult>(
       sources.map((FeedSource item) async {
         final sourceClock = Stopwatch()..start();
+        final sourceWaitLimit = _sourceWaitLimit(item.id, waitLimit);
         try {
-          final cursor = cursors[item.id] ?? '';
+          var cursor = cursors[item.id] ?? '';
+          if (cursor.isEmpty &&
+              query.isEmpty &&
+              selectedChannel == FeedChannel.following &&
+              item.id == SourceId.tieba &&
+              tiebaFollowingMode == TiebaFollowingMode.authors) {
+            cursor = 'authors';
+          }
           final page =
               await (query.isEmpty
-                      ? item.browse(selectedChannel, cursor: cursor)
+                      ? _browseSource(item, selectedChannel, cursor)
                       : item.search(query, cursor: cursor))
-                  .timeout(waitLimit);
+                  .timeout(sourceWaitLimit);
           sourceDiagnostics.recordLoad(
             batchId,
             item.id,
@@ -528,7 +660,7 @@ class MixsocialController extends ChangeNotifier {
             sourceClock.elapsed,
           );
           sourceDiagnostics.record(item.id, '读取内容', error);
-          final message = _readFailure(error, waitLimit);
+          final message = _readFailure(error, sourceWaitLimit);
           onFailure?.call(item.id, message);
           return _PageResult(null, '${item.id.label}：$message', item.id);
         }
@@ -588,6 +720,18 @@ class MixsocialController extends ChangeNotifier {
     notifyListeners();
     if (_restoreSession(sessionKey)) return;
     await refresh(clearItems: true);
+  }
+
+  Future<void> selectTiebaFollowingMode(TiebaFollowingMode value) async {
+    if (tiebaFollowingMode == value) return;
+    _rememberSession();
+    _invalidateContent(clearItems: true);
+    tiebaFollowingMode = value;
+    notifyListeners();
+    if (channel == FeedChannel.following && searchQuery.isEmpty) {
+      if (_restoreSession(sessionKey)) return;
+      await refresh(clearItems: true);
+    }
   }
 
   Future<void> toggleLayout() async {
@@ -675,6 +819,61 @@ class MixsocialController extends ChangeNotifier {
 
   Future<List<String>> followingForums() => tieba.followingForums();
 
+  Future<List<FollowedForum>> followingForumDetails() async {
+    try {
+      final details = await tieba.followingForumDetails();
+      if (details.isNotEmpty) return details;
+    } catch (_) {}
+    final names = await tieba.followingForums();
+    return names.map((name) => FollowedForum(name: name)).toList();
+  }
+
+  Future<AuthorPage> followingAuthors(SourceId id, {String cursor = ''}) async {
+    final target = _source(id);
+    if (target is! FollowingAuthorsReader) {
+      return const AuthorPage();
+    }
+    final page = await (target as FollowingAuthorsReader).followingAuthors(
+      cursor: cursor,
+    );
+    if (page.authors.isNotEmpty) {
+      unawaited(settings.upsertFollowedAuthors(page.authors));
+    }
+    return page;
+  }
+
+  Future<List<Author>> localFollowedAuthors({
+    SourceId sourceFilter = SourceId.all,
+  }) async {
+    final stored = await settings.followedAuthors();
+    final byKey = <String, Author>{
+      for (final author in stored)
+        if (!isAuthorBlocked(author.ref) &&
+            isFollowing(author.ref, fallback: true))
+          author.ref.key: author,
+    };
+    for (final item in items) {
+      final author = item.author;
+      if (author.ref.isIdentifiable &&
+          !isAuthorBlocked(author.ref) &&
+          isFollowing(author.ref, fallback: author.following)) {
+        final existing = byKey[author.ref.key];
+        if (existing == null ||
+            existing.avatar.isEmpty && author.avatar.isNotEmpty) {
+          byKey[author.ref.key] = author.copyWith(following: true);
+        }
+      }
+    }
+    final list = byKey.values
+        .where(
+          (author) =>
+              sourceFilter == SourceId.all || author.ref.source == sourceFilter,
+        )
+        .toList();
+    list.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    return list;
+  }
+
   bool? confirmedForumFollowing(String forum) =>
       _confirmedForums[normalizeForumName(forum)];
 
@@ -753,16 +952,33 @@ class MixsocialController extends ChangeNotifier {
     ProfileRef profile, {
     ProfileSection section = ProfileSection.notes,
     String cursor = '',
-  }) {
+  }) async {
     final target = _source(profile.source);
     if (target is! ProfileReader) {
       throw StateError('${profile.source.label}暂不支持作者主页');
     }
-    return (target as ProfileReader).profile(
+    final page = await (target as ProfileReader).profile(
       profile,
       section: section,
       cursor: cursor,
     );
+    if (page.following == true ||
+        isFollowing(page.ref, observed: page.following)) {
+      unawaited(
+        settings.upsertFollowedAuthors(<Author>[
+          Author(
+            ref: page.ref,
+            id: page.ref.id,
+            name: page.name,
+            avatar: page.avatar,
+            avatarUrls: page.avatarUrls,
+            description: page.description,
+            following: true,
+          ),
+        ]),
+      );
+    }
+    return page;
   }
 
   bool supportsProfile(SourceId id) =>
@@ -782,7 +998,11 @@ class MixsocialController extends ChangeNotifier {
   bool supports(SourceId id, SourceCapability capability) =>
       id != SourceId.all && _source(id).capabilities.contains(capability);
 
-  Future<String?> follow(ProfileRef profile, bool value) async {
+  Future<String?> follow(
+    ProfileRef profile,
+    bool value, {
+    Author? author,
+  }) async {
     if (!profile.isIdentifiable) throw ArgumentError('无法识别该作者');
     if (!_pendingFollows.add(profile.key)) {
       throw StateError('正在更新关注状态，请稍候');
@@ -806,16 +1026,17 @@ class MixsocialController extends ChangeNotifier {
       value
           ? _followingProfiles.add(profile.key)
           : _followingProfiles.remove(profile.key);
-      items = items
-          .map(
-            (FeedItem item) => item.author.ref.key == profile.key
-                ? item.copyWith(author: item.author.copyWith(following: value))
-                : item,
-          )
-          .toList();
+      Author? matchedAuthor = author;
+      items = items.map((FeedItem item) {
+        if (item.author.ref.key == profile.key) {
+          matchedAuthor ??= item.author;
+          return item.copyWith(author: item.author.copyWith(following: value));
+        }
+        return item;
+      }).toList();
       notifyListeners();
       try {
-        await settings.setFollowing(profile, value);
+        await settings.setFollowing(profile, value, author: matchedAuthor);
       } catch (failure) {
         return '${profile.source.label}${value ? '已关注' : '已取消关注'}，但本地记录保存失败：${safeLocalMessage(failure)}';
       }
@@ -981,9 +1202,13 @@ class MixsocialController extends ChangeNotifier {
 
   bool isSaved(FeedItem item) => _savedKeys.contains(item.key);
 
+  bool isRead(FeedItem item) => _readKeys.contains(item.key);
+
   Future<void> recordHistory(FeedItem item) async {
     await settings.addHistory(item);
-    _readKeys.add(item.key);
+    if (_readKeys.add(item.key)) {
+      notifyListeners();
+    }
   }
 
   Future<List<FeedItem>> historyItems() async =>
@@ -1187,9 +1412,13 @@ class _FeedSession {
     this.cursors,
     this.more,
     this.paginationError,
+    this.error,
+    this.sourceErrors,
     this.filters,
+    this.followingMode,
   );
   final XhsSearchFilters filters;
+  final TiebaFollowingMode followingMode;
   final SourceId source;
   final FeedChannel channel;
   final String query;
@@ -1199,6 +1428,8 @@ class _FeedSession {
   final Map<SourceId, String> cursors;
   final Set<SourceId> more;
   final String? paginationError;
+  final String? error;
+  final Map<SourceId, String> sourceErrors;
 }
 
 class _PageResult {

@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
+import android.webkit.CookieManager
 import com.xjz.mixsocial.go.mobilecore.Mobilecore
 import com.xjz.mixsocial.go.mobilecore.Tieba
 import com.xjz.mixsocial.go.mobilecore.Zhihu
@@ -14,6 +15,8 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.Executors
+import kotlin.math.min
+import kotlin.math.sqrt
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -31,6 +34,34 @@ class MixsocialCorePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        if (call.method == "zhihu.webCookieHeader" || call.method == "zhihu.restoreWebCookies") {
+            try {
+                val manager = CookieManager.getInstance()
+                if (call.method == "zhihu.webCookieHeader") {
+                    result.success(zhihuCookies(manager.getCookie("https://www.zhihu.com/").orEmpty()).joinToString("; "))
+                } else {
+                    val cookies = zhihuCookies(arguments(call)["credential"]?.toString().orEmpty())
+                    require(cookies.size == 3) { "知乎网页登录凭据不完整" }
+                    var remaining = cookies.size
+                    var accepted = true
+                    for (cookie in cookies) {
+                        val httpOnly = if (cookie.startsWith("z_c0=")) "; HttpOnly" else ""
+                        manager.setCookie("https://www.zhihu.com/", "$cookie; Domain=.zhihu.com; Path=/; Secure$httpOnly") { success ->
+                            accepted = accepted && success
+                            remaining--
+                            if (remaining == 0) {
+                                manager.flush()
+                                if (accepted) result.success(null)
+                                else result.error("COOKIE_FAILED", "知乎网页登录凭据恢复失败", null)
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                result.error("COOKIE_FAILED", "知乎网页登录凭据读取或恢复失败", null)
+            }
+            return
+        }
         if (call.method == "tieba.cancel" || call.method == "zhihu.cancel") {
             val requestId = (call.arguments as? Map<*, *>)?.get("requestId")?.toString().orEmpty()
             if (call.method == "tieba.cancel") tieba?.cancel(requestId) else zhihu?.cancel(requestId)
@@ -89,6 +120,19 @@ class MixsocialCorePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                         val arguments = arguments(call)
                         requireTieba().followingForumsWithRequest(
                             arguments["requestId"]?.toString() ?: "",
+                        )
+                    }
+                    "tieba.followingForumDetails" -> {
+                        val arguments = arguments(call)
+                        requireTieba().followingForumDetailsWithRequest(
+                            arguments["requestId"]?.toString() ?: "",
+                        )
+                    }
+                    "tieba.followingAuthors" -> {
+                        val arguments = arguments(call)
+                        requireTieba().followingAuthorsWithRequest(
+                            arguments["requestId"]?.toString() ?: "",
+                            arguments["cursor"]?.toString() ?: "",
                         )
                     }
                     "tieba.follow" -> {
@@ -200,6 +244,21 @@ class MixsocialCorePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                             arguments["ref"]?.toString() ?: "{}",
                         )
                     }
+                    "zhihu.profile" -> {
+                        val arguments = arguments(call)
+                        requireZhihu().profileWithRequest(
+                            arguments["requestId"]?.toString() ?: "",
+                            arguments["ref"]?.toString() ?: "{}",
+                            arguments["cursor"]?.toString() ?: "",
+                        )
+                    }
+                    "zhihu.followingAuthors" -> {
+                        val arguments = arguments(call)
+                        requireZhihu().followingAuthorsWithRequest(
+                            arguments["requestId"]?.toString() ?: "",
+                            arguments["cursor"]?.toString() ?: "",
+                        )
+                    }
                     "zhihu.search" -> {
                         val arguments = arguments(call)
                         requireZhihu().searchWithRequest(
@@ -294,6 +353,14 @@ class MixsocialCorePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     private fun arguments(call: MethodCall): Map<*, *> =
         call.arguments as? Map<*, *> ?: throw IllegalArgumentException("${call.method} requires arguments")
 
+    private fun zhihuCookies(header: String): List<String> {
+        require(!header.contains('\r') && !header.contains('\n'))
+        val allowed = setOf("_xsrf", "d_c0", "z_c0")
+        return header.split(';').map { it.trim() }
+            .filter { it.substringBefore('=') in allowed && it.substringAfter('=', "").isNotEmpty() }
+            .distinctBy { it.substringBefore('=') }
+    }
+
     private fun errorCode(error: Throwable): String {
         val message = error.message.orEmpty().lowercase()
         return when {
@@ -316,7 +383,7 @@ class MixsocialCorePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         }
         val headers = arguments["headers"] as? Map<*, *> ?: emptyMap<String, String>()
         val maxDimension = ((arguments["maxDimension"] as? Number)?.toInt() ?: 2048)
-            .coerceIn(256, 4096)
+            .coerceIn(256, 16384)
         val downloaded = download(rawUrl, headers)
         return normalizeImage(downloaded, maxDimension)
     }
@@ -390,13 +457,22 @@ class MixsocialCorePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
         // Do not JPEG-encode an already suitable JPEG/PNG/WebP a second time.
         // This matters for small text and line art in feed covers.
+        val pixels = bounds.outWidth.toLong() * bounds.outHeight
         if (maxOf(bounds.outWidth, bounds.outHeight) <= maxDimension &&
+            pixels <= MAX_DECODE_PIXELS &&
             bounds.outMimeType in setOf("image/jpeg", "image/png", "image/webp", "image/gif")
         ) return source
 
+        val targetScale = min(1.0, min(
+            maxDimension.toDouble() / maxOf(bounds.outWidth, bounds.outHeight),
+            sqrt(MAX_DECODE_PIXELS.toDouble() / pixels),
+        ))
+        val targetWidth = (bounds.outWidth * targetScale).toInt().coerceAtLeast(1)
+        val targetHeight = (bounds.outHeight * targetScale).toInt().coerceAtLeast(1)
         var sampleSize = 1
-        while (bounds.outWidth / sampleSize > maxDimension * 2 ||
-            bounds.outHeight / sampleSize > maxDimension * 2
+        while (bounds.outWidth / sampleSize > targetWidth * 2 ||
+            bounds.outHeight / sampleSize > targetHeight * 2 ||
+            pixels / sampleSize / sampleSize > MAX_DECODE_PIXELS
         ) {
             sampleSize *= 2
         }
@@ -407,9 +483,8 @@ class MixsocialCorePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         var bitmap = BitmapFactory.decodeByteArray(source, 0, source.size, options)
             ?: error("Android 无法解码该图片")
         try {
-            val longest = maxOf(bitmap.width, bitmap.height)
-            if (longest > maxDimension) {
-                val scale = maxDimension.toFloat() / longest.toFloat()
+            val scale = min(targetWidth.toFloat() / bitmap.width, targetHeight.toFloat() / bitmap.height)
+            if (scale < 1f) {
                 val scaled = Bitmap.createScaledBitmap(
                     bitmap,
                     (bitmap.width * scale).toInt().coerceAtLeast(1),
@@ -433,6 +508,7 @@ class MixsocialCorePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     private companion object {
         const val MAX_IMAGE_BYTES = 25L * 1024L * 1024L
+        const val MAX_DECODE_PIXELS = 12_000_000L
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {

@@ -193,6 +193,16 @@ const Map<String, String> _emoticonGlyphByName = <String, String>{
   '蜡烛': '🕯️',
   '三道杠': '☰',
   '噗': '🤭',
+  '狗头': '🐶',
+  '笑哭': '😂',
+  '捂脸': '🤦',
+  '酸了': '🍋',
+  '吃瓜': '🍉',
+  '点赞': '👍',
+  '牛啤': '🐮',
+  '泪目': '🥹',
+  '抱抱': '🤗',
+  '打call': '📣',
 };
 
 /// Converts source-internal emoticon asset IDs into a readable inline glyph.
@@ -310,6 +320,7 @@ class Author {
     required this.name,
     this.avatar = '',
     this.avatarUrls = const <String>[],
+    this.description = '',
     this.following = false,
   });
 
@@ -318,6 +329,7 @@ class Author {
   final String name;
   final String avatar;
   final List<String> avatarUrls;
+  final String description;
   final bool following;
 
   factory Author.fromJson(Map<String, Object?> json, SourceId source) {
@@ -331,6 +343,7 @@ class Author {
       name: json['name']?.toString() ?? '未知用户',
       avatar: avatars.firstOrNull ?? '',
       avatarUrls: avatars.skip(1).toList(),
+      description: json['description']?.toString() ?? '',
       following: json['following'] == true,
     );
   }
@@ -341,6 +354,7 @@ class Author {
     'name': name,
     if (avatar.isNotEmpty) 'avatar': avatar,
     if (avatarUrls.isNotEmpty) 'avatar_urls': avatarUrls,
+    if (description.isNotEmpty) 'description': description,
     if (following) 'following': true,
   };
 
@@ -350,6 +364,7 @@ class Author {
     String? name,
     String? avatar,
     List<String>? avatarUrls,
+    String? description,
     bool? following,
   }) => Author(
     ref: ref ?? this.ref,
@@ -358,8 +373,83 @@ class Author {
     avatar: avatar ?? this.avatar,
     avatarUrls:
         avatarUrls ?? (avatar == null ? this.avatarUrls : const <String>[]),
+    description: description ?? this.description,
     following: following ?? this.following,
   );
+}
+
+class AuthorPage {
+  const AuthorPage({
+    this.authors = const <Author>[],
+    this.nextCursor = '',
+    this.hasMore = false,
+  });
+
+  final List<Author> authors;
+  final String nextCursor;
+  final bool hasMore;
+
+  factory AuthorPage.fromJson(
+    Map<String, Object?> json, {
+    SourceId source = SourceId.all,
+  }) => AuthorPage(
+    authors: listOfMaps(json['authors'])
+        .map((Map<String, Object?> item) => Author.fromJson(item, source))
+        .toList(),
+    nextCursor: json['nextCursor']?.toString() ?? '',
+    hasMore: json['hasMore'] == true,
+  );
+
+  static AuthorPage decode(String value, {SourceId source = SourceId.all}) =>
+      AuthorPage.fromJson(mapOf(jsonDecode(value)), source: source);
+}
+
+class FollowedForum {
+  const FollowedForum({
+    this.id = '',
+    required this.name,
+    this.avatar = '',
+    this.level = 0,
+    this.levelName = '',
+    this.score = 0,
+    this.nextScore = 0,
+    this.signed = false,
+    this.hotNum = 0,
+  });
+
+  final String id;
+  final String name;
+  final String avatar;
+  final int level;
+  final String levelName;
+  final int score;
+  final int nextScore;
+  final bool signed;
+  final int hotNum;
+
+  factory FollowedForum.fromJson(Map<String, Object?> json) => FollowedForum(
+    id: json['id']?.toString() ?? '',
+    name: json['name']?.toString() ?? '',
+    avatar: json['avatar']?.toString() ?? '',
+    level: integer(json['level']),
+    levelName: json['levelName']?.toString() ?? '',
+    score: integer(json['score']),
+    nextScore: integer(json['nextScore']),
+    signed: json['signed'] == true,
+    hotNum: integer(json['hotNum']),
+  );
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    if (id.isNotEmpty) 'id': id,
+    'name': name,
+    if (avatar.isNotEmpty) 'avatar': avatar,
+    if (level != 0) 'level': level,
+    if (levelName.isNotEmpty) 'levelName': levelName,
+    if (score != 0) 'score': score,
+    if (nextScore != 0) 'nextScore': nextScore,
+    if (signed) 'signed': true,
+    if (hotNum != 0) 'hotNum': hotNum,
+  };
 }
 
 List<String> _authorAvatarUrls(Map<String, Object?> json) {
@@ -477,6 +567,24 @@ class MediaItem {
       : previewUrl;
   String get displayUrl => previewImageUrl;
   double get aspectRatio => width > 0 && height > 0 ? width / height : 3 / 4;
+  bool get isLongImage =>
+      kind == 'image' && width > 0 && height > 0 && height / width >= 2.35;
+  bool get isGif {
+    if (kind != 'image') return false;
+    final lowerFormat = format.toLowerCase();
+    if (lowerFormat.contains('gif')) return true;
+    final pattern = RegExp(r'\.gif(?:$|[?#&!])', caseSensitive: false);
+    return pattern.hasMatch(url) || pattern.hasMatch(previewUrl);
+  }
+
+  String get formattedDuration {
+    if (durationMilliseconds <= 0) return '';
+    final totalSeconds = (durationMilliseconds / 1000).round();
+    if (totalSeconds <= 0) return '';
+    final minutes = totalSeconds ~/ 60;
+    final seconds = totalSeconds % 60;
+    return '${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
+  }
 
   factory MediaItem.fromJson(Map<String, Object?> json) => MediaItem(
     kind: json['kind']?.toString() ?? 'image',
@@ -536,9 +644,16 @@ class FeedItem {
 
   String get forumName {
     if (ref.source != SourceId.tieba || tags.isEmpty) return '';
-    final value = tags.first.trim();
+    final value = tags
+        .firstWhere((tag) => tag.trim().endsWith('吧'), orElse: () => tags.first)
+        .trim();
+    if (value == '置顶' || value == '精华') return '';
     return value.endsWith('吧') ? value.substring(0, value.length - 1) : value;
   }
+
+  bool get isTop => ref.source == SourceId.tieba && tags.contains('置顶');
+
+  bool get isGood => ref.source == SourceId.tieba && tags.contains('精华');
 
   factory FeedItem.fromJson(Map<String, Object?> json) {
     final ref = ContentRef.fromJson(mapOf(json['ref']));

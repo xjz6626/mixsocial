@@ -6,256 +6,23 @@ import 'app_controller.dart';
 import 'design_system.dart';
 import 'detail_screen.dart';
 import 'feed_widgets.dart';
+import 'following_screen.dart';
 import 'forum_preferences.dart';
 import 'models.dart';
 import 'source_diagnostics.dart';
 
-class ForumHubScreen extends StatefulWidget {
+class ForumHubScreen extends StatelessWidget {
   const ForumHubScreen({super.key, required this.controller, this.preferences});
 
   final MixsocialController controller;
   final ForumPreferencesStore? preferences;
 
   @override
-  State<ForumHubScreen> createState() => _ForumHubScreenState();
-}
-
-class _ForumHubScreenState extends State<ForumHubScreen> {
-  final TextEditingController _forumController = TextEditingController();
-  late final ForumPreferencesStore _preferences =
-      widget.preferences ?? ForumPreferencesStore();
-  List<String> _following = const <String>[];
-  List<String> _recent = const <String>[];
-  List<String> _pinned = const <String>[];
-  String _filter = '';
-  int _generation = 0;
-  Object? _error;
-  bool _loading = true;
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(_load());
-  }
-
-  @override
-  void dispose() {
-    _forumController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _load() async {
-    final generation = ++_generation;
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
-    List<String> recent = _recent;
-    List<String> pinned = _pinned;
-    List<String> following = const <String>[];
-    Object? error;
-    try {
-      recent = await widget.controller.recentForums();
-      pinned = await _preferences.pinnedForums();
-      following = await widget.controller.followingForums();
-    } catch (failure) {
-      error = failure;
-    }
-    if (!mounted || generation != _generation) return;
-    setState(() {
-      _recent = recent;
-      _pinned = pinned;
-      if (error == null) _following = following;
-      _error = error;
-      _loading = false;
-    });
-  }
-
-  Future<void> _pin(String forum) async {
-    try {
-      await _preferences.setPinned(forum, !_pinned.contains(forum));
-      final pins = await _preferences.pinnedForums();
-      if (mounted) setState(() => _pinned = pins);
-    } catch (error) {
-      _message('更新本地置顶失败：${safeLocalMessage(error)}');
-    }
-  }
-
-  void _message(String message) {
-    if (mounted) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(message)));
-    }
-  }
-
-  Future<void> _removeRecent(String forum) async {
-    try {
-      await widget.controller.settings.removeRecentForum(forum);
-      if (mounted) {
-        setState(() => _recent = _recent.where((v) => v != forum).toList());
-      }
-    } catch (error) {
-      _message('移除最近访问失败：${safeLocalMessage(error)}');
-    }
-  }
-
-  Future<void> _openForum(String value) async {
-    final forum = value.trim().replaceFirst(RegExp(r'吧$'), '');
-    if (forum.isEmpty) return;
-    await Navigator.push<void>(
-      context,
-      MaterialPageRoute<void>(
-        builder: (_) => ForumScreen(
-          controller: widget.controller,
-          forum: forum,
-          preferences: _preferences,
-        ),
-      ),
-    );
-    if (mounted) await _load();
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final forums = <String>{..._pinned, ..._following}
-        .where((name) => !widget.controller.isForumBlocked(name))
-        .where((name) => name.toLowerCase().contains(_filter.toLowerCase()))
-        .toList();
-    return Scaffold(
-      appBar: AppBar(title: const Text('贴吧目录')),
-      body: RefreshIndicator(
-        onRefresh: _load,
-        child: CustomScrollView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          slivers: <Widget>[
-            SliverToBoxAdapter(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    TextField(
-                      key: const Key('forum-name-input'),
-                      controller: _forumController,
-                      textInputAction: TextInputAction.go,
-                      onSubmitted: _openForum,
-                      decoration: InputDecoration(
-                        hintText: '输入吧名，例如：golang',
-                        prefixIcon: const Icon(Icons.forum_outlined),
-                        suffixIcon: IconButton(
-                          tooltip: '进入贴吧',
-                          onPressed: () => _openForum(_forumController.text),
-                          icon: const Icon(Icons.arrow_forward),
-                        ),
-                        border: const OutlineInputBorder(),
-                      ),
-                    ),
-                    if (_loading) ...<Widget>[
-                      const SizedBox(height: 14),
-                      const LinearProgressIndicator(minHeight: 2),
-                    ],
-                    if (_recent.isNotEmpty) ...<Widget>[
-                      const SizedBox(height: 22),
-                      Text(
-                        '最近访问',
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
-                      const SizedBox(height: 10),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: _recent
-                            .where(
-                              (name) => !widget.controller.isForumBlocked(name),
-                            )
-                            .map(
-                              (String forum) => InputChip(
-                                avatar: const Icon(Icons.history, size: 17),
-                                label: Text('$forum吧'),
-                                onPressed: () => _openForum(forum),
-                                onDeleted: () => _removeRecent(forum),
-                                deleteButtonTooltipMessage: '移除最近访问',
-                              ),
-                            )
-                            .toList(),
-                      ),
-                    ],
-                    const SizedBox(height: 22),
-                    Row(
-                      children: <Widget>[
-                        Expanded(
-                          child: Text(
-                            '常看与关注的吧',
-                            style: Theme.of(context).textTheme.titleMedium,
-                          ),
-                        ),
-                        Text('${forums.length}'),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    TextField(
-                      key: const Key('forum-list-filter'),
-                      onChanged: (value) =>
-                          setState(() => _filter = value.trim()),
-                      decoration: const InputDecoration(
-                        hintText: '筛选已关注和置顶的吧',
-                        prefixIcon: Icon(Icons.filter_list),
-                      ),
-                    ),
-                    if (_error != null) ...<Widget>[
-                      const SizedBox(height: 10),
-                      Card(
-                        child: Padding(
-                          padding: const EdgeInsets.all(14),
-                          child: Text(
-                            '登录贴吧后可读取关注吧列表。\n${safeSourceMessage(_error!)}',
-                            style: Theme.of(context).textTheme.bodyMedium,
-                          ),
-                        ),
-                      ),
-                    ] else if (!_loading && forums.isEmpty) ...<Widget>[
-                      const SizedBox(height: 10),
-                      Text(_filter.isEmpty ? '暂无已关注或置顶贴吧' : '没有匹配的贴吧'),
-                    ],
-                    const SizedBox(height: 8),
-                  ],
-                ),
-              ),
-            ),
-            SliverPadding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              sliver: SliverList.builder(
-                itemCount: forums.length,
-                itemBuilder: (BuildContext context, int index) {
-                  final forum = forums[index];
-                  return ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: CircleAvatar(
-                      child: Text(forum.characters.first.toUpperCase()),
-                    ),
-                    title: Text('$forum吧'),
-                    subtitle: widget.controller.isForumBlocked(forum)
-                        ? const Text('已在本地屏蔽')
-                        : null,
-                    trailing: IconButton(
-                      tooltip: _pinned.contains(forum) ? '取消本地置顶' : '本地置顶',
-                      onPressed: () => _pin(forum),
-                      icon: Icon(
-                        _pinned.contains(forum)
-                            ? Icons.push_pin
-                            : Icons.push_pin_outlined,
-                      ),
-                    ),
-                    onTap: () => _openForum(forum),
-                  );
-                },
-              ),
-            ),
-            const SliverToBoxAdapter(child: SizedBox(height: 28)),
-          ],
-        ),
-      ),
+    return FollowedForumsView(
+      controller: controller,
+      preferences: preferences,
+      embedded: false,
     );
   }
 }
@@ -293,6 +60,7 @@ class _ForumScreenState extends State<ForumScreen> {
   bool _loading = true;
   bool _loadingMore = false;
   bool _searching = false;
+  bool _topThreadsExpanded = false;
   bool? _following;
   bool _checkingFollow = false;
   bool _followWorking = false;
@@ -522,7 +290,7 @@ class _ForumScreenState extends State<ForumScreen> {
   }
 
   Future<void> _open(FeedItem item) async {
-    await widget.controller.recordHistory(item);
+    unawaited(widget.controller.recordHistory(item).catchError((Object _) {}));
     if (!mounted) return;
     await Navigator.push<void>(
       context,
@@ -533,9 +301,33 @@ class _ForumScreenState extends State<ForumScreen> {
     );
   }
 
+  void _openItemMedia(FeedItem item, MediaItem selected, int index) {
+    unawaited(widget.controller.recordHistory(item).catchError((Object _) {}));
+    final images = item.media.where((m) => m.kind != 'video').toList();
+    if (images.isEmpty) {
+      unawaited(_open(item));
+      return;
+    }
+    unawaited(
+      openMediaPreview(
+        context,
+        source: item.ref.source,
+        media: selected,
+        images: images,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final visibleItems = widget.controller.prepareItems(_items);
+    final topItems = _query.isEmpty && _sortType != 2
+        ? visibleItems.where((item) => item.isTop).toList()
+        : const <FeedItem>[];
+    final regularItems = topItems.isEmpty
+        ? visibleItems
+        : visibleItems.where((item) => !item.isTop).toList();
+    final hasTopBanner = topItems.isNotEmpty;
     return Scaffold(
       appBar: AppBar(
         title: Text('${widget.forum}吧'),
@@ -609,11 +401,14 @@ class _ForumScreenState extends State<ForumScreen> {
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
               child: SegmentedButton<int>(
+                key: const Key('forum-sort-selector'),
                 segments: const <ButtonSegment<int>>[
                   ButtonSegment<int>(value: 0, label: Text('最新回复')),
                   ButtonSegment<int>(value: 1, label: Text('最新发布')),
+                  ButtonSegment<int>(value: 2, label: Text('精华')),
                 ],
                 selected: <int>{_sortType},
+                showSelectedIcon: false,
                 onSelectionChanged: (Set<int> values) {
                   unawaited(_setSort(values.single));
                 },
@@ -681,10 +476,28 @@ class _ForumScreenState extends State<ForumScreen> {
                       controller: _scrollController,
                       physics: const AlwaysScrollableScrollPhysics(),
                       padding: const EdgeInsets.fromLTRB(12, 4, 12, 28),
-                      itemCount: visibleItems.length + 1,
+                      itemCount: regularItems.length + (hasTopBanner ? 2 : 1),
                       separatorBuilder: (_, _) => const SizedBox(height: 8),
                       itemBuilder: (BuildContext context, int index) {
-                        if (index == visibleItems.length) {
+                        if (hasTopBanner && index == 0) {
+                          return Align(
+                            alignment: Alignment.topCenter,
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 920),
+                              child: _TopThreadsBanner(
+                                items: topItems,
+                                expanded: _topThreadsExpanded,
+                                onToggle: () => setState(
+                                  () => _topThreadsExpanded =
+                                      !_topThreadsExpanded,
+                                ),
+                                onOpen: _open,
+                              ),
+                            ),
+                          );
+                        }
+                        final itemIndex = hasTopBanner ? index - 1 : index;
+                        if (itemIndex == regularItems.length) {
                           if (_loadingMore) {
                             return const Padding(
                               padding: EdgeInsets.all(18),
@@ -740,9 +553,17 @@ class _ForumScreenState extends State<ForumScreen> {
                           child: ConstrainedBox(
                             constraints: const BoxConstraints(maxWidth: 920),
                             child: _ForumFeedCard(
-                              item: visibleItems[index],
+                              item: regularItems[itemIndex],
+                              isRead: widget.controller.isRead(
+                                regularItems[itemIndex],
+                              ),
                               density: widget.controller.density,
-                              onTap: () => _open(visibleItems[index]),
+                              onTap: () => _open(regularItems[itemIndex]),
+                              onOpenMedia: (media, idx) => _openItemMedia(
+                                regularItems[itemIndex],
+                                media,
+                                idx,
+                              ),
                             ),
                           ),
                         );
@@ -756,19 +577,125 @@ class _ForumScreenState extends State<ForumScreen> {
   }
 }
 
+class _TopThreadsBanner extends StatelessWidget {
+  const _TopThreadsBanner({
+    required this.items,
+    required this.expanded,
+    required this.onToggle,
+    required this.onOpen,
+  });
+
+  final List<FeedItem> items;
+  final bool expanded;
+  final VoidCallback onToggle;
+  final ValueChanged<FeedItem> onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final preview = expanded ? items : items.take(2).toList();
+    return Card(
+      key: const Key('forum-top-threads-banner'),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        child: Column(
+          children: <Widget>[
+            for (final item in preview)
+              InkWell(
+                onTap: () => onOpen(item),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 5),
+                  child: Row(
+                    children: <Widget>[
+                      const _ThreadFlagChip(
+                        label: '置顶',
+                        color: Color(0xff1769e0),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          item.title.isEmpty ? item.summary : item.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodyMedium
+                              ?.copyWith(fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            if (items.length > 2)
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton.icon(
+                  key: const Key('toggle-top-threads'),
+                  onPressed: onToggle,
+                  icon: Icon(
+                    expanded ? Icons.expand_less : Icons.expand_more,
+                    size: 18,
+                  ),
+                  label: Text(
+                    expanded ? '收起置顶' : '展开全部 ${items.length} 条置顶',
+                    style: TextStyle(fontSize: 12, color: colors.primary),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ThreadFlagChip extends StatelessWidget {
+  const _ThreadFlagChip({required this.label, required this.color});
+
+  final String label;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(5),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            color: color,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _ForumFeedCard extends StatelessWidget {
   const _ForumFeedCard({
     required this.item,
     required this.density,
     required this.onTap,
+    this.isRead = false,
+    this.onOpenMedia,
   });
 
   final FeedItem item;
   final FeedDensity density;
   final VoidCallback onTap;
+  final bool isRead;
+  final void Function(MediaItem selected, int index)? onOpenMedia;
 
   @override
   Widget build(BuildContext context) {
+    final imageItems = item.media.where((m) => m.kind != 'video').toList();
+    final showMultiImageGrid = imageItems.length >= 2;
+    final colors = Theme.of(context).colorScheme;
     return Card(
       child: InkWell(
         onTap: onTap,
@@ -778,62 +705,113 @@ class _ForumFeedCard extends StatelessWidget {
             FeedDensity.standard => 13,
             FeedDensity.comfortable => 17,
           }),
-          child: Row(
+          child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      item.title.isEmpty ? item.summary : item.title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    if (item.summary.isNotEmpty &&
-                        item.summary != item.title) ...<Widget>[
-                      const SizedBox(height: 6),
-                      Text(
-                        item.summary,
-                        maxLines: 3,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.bodyMedium,
-                      ),
-                    ],
-                    const SizedBox(height: 10),
-                    Row(
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
-                        AuthorAvatar(author: item.author, radius: 10),
-                        const SizedBox(width: 6),
-                        Expanded(
-                          child: Text(
-                            item.author.name,
-                            maxLines: 1,
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            if (item.isTop) ...<Widget>[
+                              const Padding(
+                                padding: EdgeInsets.only(top: 2, right: 6),
+                                child: _ThreadFlagChip(
+                                  label: '置顶',
+                                  color: Color(0xff1769e0),
+                                ),
+                              ),
+                            ],
+                            if (item.isGood) ...<Widget>[
+                              const Padding(
+                                padding: EdgeInsets.only(top: 2, right: 6),
+                                child: _ThreadFlagChip(
+                                  label: '精',
+                                  color: Color(0xffe06a2b),
+                                ),
+                              ),
+                            ],
+                            Expanded(
+                              child: Text(
+                                item.title.isEmpty ? item.summary : item.title,
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.titleMedium
+                                    ?.copyWith(
+                                      fontWeight: FontWeight.w700,
+                                      color: isRead
+                                          ? colors.onSurfaceVariant
+                                          : colors.onSurface,
+                                    ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        if (item.summary.isNotEmpty &&
+                            item.summary != item.title) ...<Widget>[
+                          const SizedBox(height: 6),
+                          Text(
+                            item.summary,
+                            maxLines: 3,
                             overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodyMedium
+                                ?.copyWith(color: colors.onSurfaceVariant),
                           ),
-                        ),
-                        CompactStat(
-                          icon: Icons.chat_bubble_outline,
-                          value: item.stats.comments,
-                        ),
+                        ],
                       ],
                     ),
-                  ],
-                ),
-              ),
-              if (item.media.isNotEmpty) ...<Widget>[
-                const SizedBox(width: 10),
-                SizedBox(
-                  width: 94,
-                  child: FeedMediaPreview(
-                    item: item,
-                    borderRadius: BorderRadius.circular(9),
                   ),
+                  if (item.media.isNotEmpty && !showMultiImageGrid) ...<Widget>[
+                    const SizedBox(width: 10),
+                    SizedBox(
+                      width: 98,
+                      height: 86,
+                      child: FeedMediaPreview(
+                        item: item,
+                        borderRadius: BorderRadius.circular(9),
+                        showSourceBadge: false,
+                        onTap:
+                            onOpenMedia != null &&
+                                item.media.first.kind == 'image'
+                            ? () => onOpenMedia!(imageItems.first, 0)
+                            : null,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              if (showMultiImageGrid) ...<Widget>[
+                const SizedBox(height: 10),
+                FeedMediaGridStrip(
+                  media: imageItems,
+                  source: item.ref.source,
+                  onOpenMedia: onOpenMedia,
+                  height: density == FeedDensity.compact ? 92 : 108,
                 ),
               ],
+              const SizedBox(height: 10),
+              Row(
+                children: <Widget>[
+                  AuthorAvatar(author: item.author, radius: 10),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      item.author.name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  CompactStat(
+                    icon: Icons.chat_bubble_outline,
+                    value: item.stats.comments,
+                  ),
+                ],
+              ),
             ],
           ),
         ),

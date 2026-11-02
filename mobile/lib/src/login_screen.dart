@@ -6,6 +6,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 import 'app_controller.dart';
 import 'design_system.dart';
 import 'device_transfer_screen.dart';
+import 'following_screen.dart';
 import 'forum_screen.dart';
 import 'diagnostics_screen.dart';
 import 'source_diagnostics.dart';
@@ -38,6 +39,7 @@ class _AccountScreenState extends State<AccountScreen> {
   int _statusGeneration = 0;
   bool _openingXhsProfile = false;
   bool _openingTiebaProfile = false;
+  bool _openingZhihuProfile = false;
   Object? _xhsStatusError;
 
   @override
@@ -232,6 +234,34 @@ class _AccountScreenState extends State<AccountScreen> {
         setState(() {
           _openingTiebaProfile = false;
           _tiebaStatus = widget.controller.tieba.sessionStatus;
+        });
+      }
+    }
+  }
+
+  Future<void> _openZhihuProfile() async {
+    if (_checking || _openingZhihuProfile) return;
+    setState(() => _openingZhihuProfile = true);
+    try {
+      final author = await widget.controller.zhihu.currentProfile();
+      if (!mounted) return;
+      await Navigator.push<void>(
+        context,
+        MaterialPageRoute<void>(
+          builder: (_) => ProfileScreen(
+            controller: widget.controller,
+            author: author,
+            isOwnProfile: true,
+          ),
+        ),
+      );
+    } catch (error) {
+      if (mounted) _showMessage(SourceFailure.from(error).message, error: true);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _openingZhihuProfile = false;
+          _zhihuStatus = widget.controller.zhihu.sessionStatus;
         });
       }
     }
@@ -614,6 +644,15 @@ class _AccountScreenState extends State<AccountScreen> {
               icon: const Icon(Icons.verified_user_outlined),
               label: const Text('重新验证登录'),
             ),
+          if (_zhihuCredentialSaved)
+            OutlinedButton.icon(
+              key: const Key('zhihu-current-profile'),
+              onPressed: _checking || _openingZhihuProfile
+                  ? null
+                  : _openZhihuProfile,
+              icon: const Icon(Icons.person_outline),
+              label: Text(_openingZhihuProfile ? '正在读取账号…' : '我的知乎主页'),
+            ),
           const SizedBox(height: AppSpacing.sm),
           Row(
             children: <Widget>[
@@ -699,6 +738,26 @@ class _AccountScreenState extends State<AccountScreen> {
                         Card(
                           child: Column(
                             children: <Widget>[
+                              ListTile(
+                                key: const Key('open-following-hub'),
+                                leading: const Icon(
+                                  Icons.people_alt_outlined,
+                                ),
+                                title: const Text('我的关注'),
+                                subtitle: const Text(
+                                  '管理关注的作者与贴吧（含吧等级与经验）',
+                                ),
+                                trailing: const Icon(Icons.chevron_right),
+                                onTap: () => Navigator.push<void>(
+                                  context,
+                                  MaterialPageRoute<void>(
+                                    builder: (_) => FollowingHubScreen(
+                                      controller: widget.controller,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const Divider(),
                               ListTile(
                                 key: const Key('open-device-transfer'),
                                 leading: const Icon(

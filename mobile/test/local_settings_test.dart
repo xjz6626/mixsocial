@@ -69,6 +69,30 @@ void main() {
     expect(await settings.hideMedia(), isTrue);
   });
 
+  test('account cleanup is ordered with later relationship writes', () async {
+    const old = ProfileRef(source: SourceId.xhs, id: 'old-account-author');
+    const added = ProfileRef(source: SourceId.xhs, id: 'new-account-author');
+    const retained = ProfileRef(source: SourceId.tieba, id: 'other-source');
+    await settings.setFollowing(old, true);
+    await settings.setFollowing(retained, true);
+
+    await Future.wait([
+      settings.clearAccountState(SourceId.xhs),
+      settings.setFollowing(added, true),
+    ]);
+    expect(await settings.followingProfiles(), {retained.key, added.key});
+    expect(await settings.confirmedFollowing(), {
+      retained.key: true,
+      added.key: true,
+    });
+    expect(
+      (await settings.followedAuthors())
+          .map((author) => author.ref.key)
+          .toSet(),
+      {retained.key, added.key},
+    );
+  });
+
   test(
     'feed cache round-trips, caps entries and tolerates corruption',
     () async {

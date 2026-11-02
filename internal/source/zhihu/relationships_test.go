@@ -115,3 +115,81 @@ func TestAuthorFollowRejectsInvalidOrAnonymousTargetsWithoutRequests(t *testing.
 		}
 	}
 }
+
+func TestZhihuProfileAndFollowingAuthors(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v4/me":
+			writeTestJSON(t, w, map[string]any{"id": "me-1", "url_token": "me-token", "name": "本人"})
+		case "/api/v4/members/me-token/followees":
+			writeTestJSON(t, w, map[string]any{
+				"data": []any{
+					map[string]any{
+						"id":           "u42",
+						"url_token":    "alice",
+						"name":         "Alice",
+						"headline":     "Go developer",
+						"avatar_url":   "https://pic.zhimg.com/alice.jpg",
+						"is_following": true,
+					},
+				},
+				"paging": map[string]any{
+					"is_end": false,
+					"next":   "https://www.zhihu.com/api/v4/members/me-token/followees?offset=20&limit=20",
+				},
+			})
+		case "/api/v4/members/alice":
+			writeTestJSON(t, w, map[string]any{
+				"id":              "u42",
+				"url_token":       "alice",
+				"name":            "Alice",
+				"headline":        "Go developer",
+				"ip_info":         "北京",
+				"answer_count":    18,
+				"articles_count":  4,
+				"follower_count":  320,
+				"following_count": 15,
+				"is_following":    true,
+			})
+		case "/api/v4/members/alice/answers":
+			writeTestJSON(t, w, map[string]any{
+				"data": []any{
+					map[string]any{
+						"id":            "ans-1",
+						"type":          "answer",
+						"excerpt":       "这是一篇回答摘要",
+						"voteup_count":  99,
+						"comment_count": 12,
+						"created_time":  1720000000,
+						"question":      map[string]any{"id": "q-1", "title": "如何学好 Go？"},
+						"author":        map[string]any{"id": "u42", "url_token": "alice", "name": "Alice"},
+					},
+				},
+				"paging": map[string]any{"is_end": true},
+			})
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	p := New(Config{Client: server.Client(), Endpoints: testEndpoints(server.URL)})
+	p.api.setCookies(map[string]string{"z_c0": "session", "_xsrf": "csrf", "d_c0": "device"})
+
+	authors, err := p.FollowingAuthors(context.Background(), "")
+	if err != nil || len(authors.Authors) != 1 || !authors.HasMore || authors.NextCursor != "20" {
+		t.Fatalf("FollowingAuthors err=%v page=%+v", err, authors)
+	}
+	if authors.Authors[0].Name != "Alice" || authors.Authors[0].Description != "Go developer" {
+		t.Fatalf("unexpected author: %+v", authors.Authors[0])
+	}
+
+	profile, err := p.Profile(context.Background(), domain.ProfileRef{Source: domain.SourceZhihu, ID: "u42", Token: "alice"}, "")
+	if err != nil || profile.Name != "Alice" || profile.Location != "北京" || len(profile.Items) != 1 {
+		t.Fatalf("Profile err=%v page=%+v", err, profile)
+	}
+	if profile.Following == nil || !*profile.Following {
+		t.Fatalf("expected following=true, got %+v", profile.Following)
+	}
+}

@@ -1,11 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mixsocial_mobile/src/app_controller.dart';
 import 'package:mixsocial_mobile/src/detail_screen.dart';
 import 'package:mixsocial_mobile/src/local_settings.dart';
 import 'package:mixsocial_mobile/src/models.dart';
+import 'package:mixsocial_mobile/src/network_media.dart';
 import 'package:mixsocial_mobile/src/tieba_source.dart';
 import 'package:mixsocial_mobile/src/xhs_web_source.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -114,8 +117,108 @@ void main() {
     SharedPreferencesAsyncPlatform.instance =
         InMemorySharedPreferencesAsync.empty();
     controller = _Controller();
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel('mixsocial/core'),
+          (_) async => base64Decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+          ),
+        );
   });
-  tearDown(() => controller.dispose());
+  tearDown(() {
+    controller.dispose();
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('mixsocial/core'), null);
+    MediaCacheInfo.clearMemory();
+  });
+
+  testWidgets(
+    'nested comment image opens its own gallery and preserves the parent',
+    (tester) async {
+      const parentImage = MediaItem(
+        kind: 'image',
+        url: 'https://sns-webpic.xhscdn.com/parent.png',
+      );
+      const replyImage = MediaItem(
+        kind: 'image',
+        url: 'https://sns-webpic.xhscdn.com/reply.png',
+      );
+      const replySecond = MediaItem(
+        kind: 'image',
+        url: 'https://sns-webpic.xhscdn.com/reply-second.png',
+      );
+      controller.onDetail = (_) async => FeedDetail(
+        item: _note,
+        body: '',
+        comments: [
+          _comment('根评论').copyWith(
+            media: [parentImage],
+            replies: [
+              _comment('子回复').copyWith(media: [replyImage, replySecond]),
+            ],
+          ),
+        ],
+      );
+      await _showDetail(tester, controller);
+      await tester.pumpAndSettle();
+      final image = find.byWidgetPredicate(
+        (widget) =>
+            widget is SourceNetworkImage && widget.url == replySecond.url,
+      );
+      await Scrollable.ensureVisible(tester.element(image), alignment: .3);
+      await tester.pumpAndSettle();
+      await tester.tap(image);
+      await tester.pumpAndSettle();
+      final gallery = tester.widget<MediaPreviewScreen>(
+        find.byType(MediaPreviewScreen),
+      );
+      expect(gallery.media.url, replySecond.url);
+      expect(gallery.mediaItems.map((media) => media.url), [
+        replyImage.url,
+        replySecond.url,
+      ]);
+      expect(find.text('2/2'), findsOneWidget);
+      await tester.tap(find.byTooltip('关闭图片'));
+      await tester.pumpAndSettle();
+      expect(find.byType(DetailScreen), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'body images form one ordered gallery even when feed media is incomplete',
+    (tester) async {
+      controller.onDetail = (_) async => const FeedDetail(
+        item: _note,
+        body: '',
+        contentHtml:
+            '<p>前文</p><img src="https://pic.zhimg.com/one.jpg" width="100" height="50"><p>中间</p><img src="https://pic.zhimg.com/two.jpg" width="100" height="50">',
+      );
+      await _showDetail(tester, controller);
+      await tester.pumpAndSettle();
+      final secondImage = find.byWidgetPredicate(
+        (widget) =>
+            widget is ProgressiveSourceNetworkImage &&
+            widget.media.url.endsWith('/two.jpg'),
+      );
+      await Scrollable.ensureVisible(
+        tester.element(secondImage),
+        alignment: .2,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(secondImage);
+      await tester.pumpAndSettle();
+      final gallery = tester.widget<MediaPreviewScreen>(
+        find.byType(MediaPreviewScreen),
+      );
+      expect(gallery.media.url, endsWith('/two.jpg'));
+      expect(gallery.mediaItems.map((media) => media.url), [
+        'https://pic.zhimg.com/one.jpg',
+        'https://pic.zhimg.com/two.jpg',
+      ]);
+      await tester.tap(find.byTooltip('关闭图片'));
+      await tester.pumpAndSettle();
+    },
+  );
 
   testWidgets(
     'body remains readable when first comments fail and retry does not refetch body',

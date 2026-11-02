@@ -1,5 +1,8 @@
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mixsocial_mobile/src/design_system.dart';
 import 'package:mixsocial_mobile/src/feed_widgets.dart';
@@ -45,6 +48,80 @@ Widget _host(Widget child) => MaterialApp(
 );
 
 void main() {
+  setUp(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel('mixsocial/core'),
+          (_) async => base64Decode(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+          ),
+        );
+  });
+  tearDown(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(const MethodChannel('mixsocial/core'), null);
+    MediaCacheInfo.clearMemory();
+  });
+  testWidgets('list grid opens the tapped index without opening the thread', (
+    tester,
+  ) async {
+    var openedThread = false;
+    MediaItem? selected;
+    int? selectedIndex;
+    final images = List.generate(
+      4,
+      (index) => MediaItem(
+        kind: 'image',
+        url: 'https://example.com/$index.jpg',
+        width: 1200,
+        height: 800,
+      ),
+    );
+    await tester.pumpWidget(
+      _host(
+        ListFeedCard(
+          item: _itemWithMedia.copyWith(media: images),
+          onTap: () => openedThread = true,
+          onOpenMedia: (image, index) {
+            selected = image;
+            selectedIndex = index;
+          },
+        ),
+      ),
+    );
+    await tester.tap(find.byKey(const ValueKey('grid-media-tieba-1')));
+    expect(selected, images[1]);
+    expect(selectedIndex, 1);
+    expect(openedThread, isFalse);
+    expect(find.text('+1'), findsOneWidget);
+    await tester.tap(find.text('带图片的主题'));
+    await tester.pumpAndSettle();
+    expect(openedThread, isTrue);
+  });
+
+  testWidgets(
+    'masonry cover opens image while the title still opens the thread',
+    (tester) async {
+      var openedThread = false;
+      var openedImage = false;
+      await tester.pumpWidget(
+        _host(
+          MasonryFeedCard(
+            item: _itemWithMedia,
+            onTap: () => openedThread = true,
+            onOpenMedia: (_, _) => openedImage = true,
+          ),
+        ),
+      );
+      await tester.tap(find.byType(FeedMediaPreview));
+      expect(openedImage, isTrue);
+      expect(openedThread, isFalse);
+      await tester.tap(find.text('带图片的主题'));
+      await tester.pumpAndSettle();
+      expect(openedThread, isTrue);
+    },
+  );
+
   testWidgets('masonry card exposes source, title, author and like count', (
     WidgetTester tester,
   ) async {

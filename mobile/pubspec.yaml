@@ -33,6 +33,7 @@ dev_dependencies:
     sdk: flutter
   shared_preferences_platform_interface: ^2.4.2
   sqflite_common_ffi: ^2.4.2+1
+  webview_flutter_platform_interface: ^2.15.1
 
 flutter:
   uses-material-design: true

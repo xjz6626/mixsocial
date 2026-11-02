@@ -33,26 +33,40 @@ class LocalSettings {
 
   bool get databaseEnabled => _database != null;
 
-  Future<void> clearAccountState(SourceId source) async {
-    await (_relationshipWrites ?? Future<void>.value());
-    final following = await followingProfiles();
-    following.removeWhere((key) => key.startsWith('${source.id}:'));
-    await _preferences.setStringList(
-      'relationships.following',
-      following.toList(),
+  Future<void> _writeRelationship(Future<void> Function() action) {
+    final write = (_relationshipWrites ?? Future<void>.value()).then(
+      (_) => action(),
     );
-    final confirmed = await confirmedFollowing();
-    confirmed.removeWhere((key, _) => key.startsWith('${source.id}:'));
-    await _preferences.setString(
-      'relationships.confirmed',
-      jsonEncode(confirmed),
-    );
-    await _database?.clearAccountFeeds(source);
-    for (final channel in FeedChannel.values) {
-      await _preferences.remove(_cacheKey(source, channel));
-      await _preferences.remove(_cacheKey(SourceId.all, channel));
-    }
+    _relationshipWrites = write.then<void>((_) {}, onError: (Object _) {});
+    return write;
   }
+
+  Future<void> clearAccountState(SourceId source) =>
+      _writeRelationship(() async {
+        final following = await followingProfiles();
+        following.removeWhere((key) => key.startsWith('${source.id}:'));
+        await _preferences.setStringList(
+          'relationships.following',
+          following.toList(),
+        );
+        final confirmed = await confirmedFollowing();
+        confirmed.removeWhere((key, _) => key.startsWith('${source.id}:'));
+        await _preferences.setString(
+          'relationships.confirmed',
+          jsonEncode(confirmed),
+        );
+        final authors = await followedAuthors();
+        authors.removeWhere((author) => author.ref.source == source);
+        await _preferences.setString(
+          'relationships.authors',
+          jsonEncode(authors.map((item) => item.toJson()).toList()),
+        );
+        await _database?.clearAccountFeeds(source);
+        for (final channel in FeedChannel.values) {
+          await _preferences.remove(_cacheKey(source, channel));
+          await _preferences.remove(_cacheKey(SourceId.all, channel));
+        }
+      });
 
   static Future<LocalSettings> create({
     SharedPreferencesAsync? preferences,
@@ -212,6 +226,40 @@ class LocalSettings {
     }
   }
 
+  Future<List<Author>> followedAuthors() async {
+    final encoded = await _preferences.getString('relationships.authors');
+    final confirmed = await confirmedFollowing();
+    final profiles = await followingProfiles();
+    final byKey = <String, Author>{};
+    if (encoded != null) {
+      try {
+        for (final raw in listOfMaps(jsonDecode(encoded))) {
+          final author = Author.fromJson(raw, SourceId.all);
+          if (author.ref.isIdentifiable && confirmed[author.ref.key] != false) {
+            byKey[author.ref.key] = author.copyWith(following: true);
+          }
+        }
+      } catch (_) {}
+    }
+    for (final key in profiles) {
+      if (byKey.containsKey(key) || confirmed[key] == false) continue;
+      final parts = key.split(':');
+      if (parts.length < 2) continue;
+      final source = SourceId.parse(parts.first);
+      final id = parts.sublist(1).join(':');
+      final ref = ProfileRef(source: source, id: id);
+      if (ref.isIdentifiable) {
+        byKey[key] = Author(
+          ref: ref,
+          id: id,
+          name: '${source.label}用户 $id',
+          following: true,
+        );
+      }
+    }
+    return byKey.values.toList();
+  }
+
   Future<void> setForumBlocked(String forum, bool value) =>
       _writeFilter(() async {
         final forums = await blockedForums();
@@ -248,33 +296,116 @@ class LocalSettings {
   Future<void> setThemePreference(AppThemePreference value) =>
       _preferences.setString('appearance.theme', value.name);
 
-  Future<void> setFollowing(ProfileRef profile, bool value) {
-    final write = (_relationshipWrites ?? Future<void>.value()).then((_) async {
-      final profiles = await followingProfiles();
-      value ? profiles.add(profile.key) : profiles.remove(profile.key);
-      final confirmed = await confirmedFollowing();
-      confirmed[profile.key] = value;
-      await _preferences.setString(
-        'relationships.confirmed',
-        jsonEncode(confirmed),
-      );
-      await _preferences.setStringList(
-        'relationships.following',
-        profiles.toList()..sort(),
-      );
-    });
-    _relationshipWrites = write.then<void>((_) {}, onError: (Object _) {});
-    return write;
-  }
+  Future<void> setFollowing(ProfileRef profile, bool value, {Author? author}) =>
+      _writeRelationship(() async {
+        final profiles = await followingProfiles();
+        value ? profiles.add(profile.key) : profiles.remove(profile.key);
+        final confirmed = await confirmedFollowing();
+        confirmed[profile.key] = value;
+        await _preferences.setString(
+          'relationships.confirmed',
+          jsonEncode(confirmed),
+        );
+        await _preferences.setStringList(
+          'relationships.following',
+          profiles.toList()..sort(),
+        );
+        final existing = await followedAuthors();
+        final byKey = <String, Author>{
+          for (final item in existing) item.ref.key: item,
+        };
+        if (value) {
+          if (author != null && author.ref.isIdentifiable) {
+            byKey[profile.key] = _mergeAuthorSnapshot(
+              byKey[profile.key],
+              author.copyWith(following: true),
+            );
+          } else if (!byKey.containsKey(profile.key)) {
+            byKey[profile.key] = Author(
+              ref: profile,
+              id: profile.id,
+              name: '${profile.source.label}用户 ${profile.id}',
+              following: true,
+            );
+          }
+        } else {
+          byKey.remove(profile.key);
+        }
+        await _preferences.setString(
+          'relationships.authors',
+          jsonEncode(byKey.values.map((item) => item.toJson()).toList()),
+        );
+      });
 
-  Future<void> mergeFollowingProfiles(Iterable<String> values) async {
-    final profiles = await followingProfiles();
-    profiles.addAll(values.where((value) => value.trim().isNotEmpty));
-    await _preferences.setStringList(
-      'relationships.following',
-      profiles.toList()..sort(),
+  Future<void> upsertFollowedAuthors(Iterable<Author> authors) =>
+      _writeRelationship(() async {
+        final confirmed = await confirmedFollowing();
+        final profiles = await followingProfiles();
+        final existing = await followedAuthors();
+        final byKey = <String, Author>{
+          for (final item in existing) item.ref.key: item,
+        };
+        var changed = false;
+        for (final author in authors) {
+          if (!author.ref.isIdentifiable) continue;
+          if (confirmed[author.ref.key] == false) continue;
+          profiles.add(author.ref.key);
+          byKey[author.ref.key] = _mergeAuthorSnapshot(
+            byKey[author.ref.key],
+            author.copyWith(following: true),
+          );
+          changed = true;
+        }
+        if (!changed) return;
+        await _preferences.setStringList(
+          'relationships.following',
+          profiles.toList()..sort(),
+        );
+        await _preferences.setString(
+          'relationships.authors',
+          jsonEncode(byKey.values.map((item) => item.toJson()).toList()),
+        );
+      });
+
+  Author _mergeAuthorSnapshot(Author? existing, Author incoming) {
+    if (existing == null) return incoming;
+    final defaultPrefix = '${incoming.ref.source.label}用户 ';
+    final useIncomingName =
+        incoming.name.trim().isNotEmpty &&
+        incoming.name != '未知用户' &&
+        (!incoming.name.startsWith(defaultPrefix) ||
+            existing.name.startsWith(defaultPrefix));
+    return Author(
+      ref: ProfileRef(
+        source: incoming.ref.source,
+        id: incoming.ref.id,
+        token: incoming.ref.token.isNotEmpty
+            ? incoming.ref.token
+            : existing.ref.token,
+        url: incoming.ref.url.isNotEmpty ? incoming.ref.url : existing.ref.url,
+      ),
+      id: incoming.id.isNotEmpty ? incoming.id : existing.id,
+      name: useIncomingName ? incoming.name : existing.name,
+      avatar: incoming.avatar.isNotEmpty ? incoming.avatar : existing.avatar,
+      avatarUrls: incoming.avatarUrls.isNotEmpty
+          ? incoming.avatarUrls
+          : existing.avatarUrls,
+      description: incoming.description.isNotEmpty
+          ? incoming.description
+          : existing.description,
+      following: true,
     );
   }
+
+  Future<void> mergeFollowingProfiles(Iterable<String> values) =>
+      _writeRelationship(() async {
+        final profiles = await followingProfiles();
+        profiles.addAll(values.where((value) => value.trim().isNotEmpty));
+        await _preferences.setStringList(
+          'relationships.following',
+          profiles.toList()..sort(),
+        );
+      });
 
   Future<List<FeedItem>> historyItems() =>
       _database?.historyItems() ?? _historyRecovery.read();
@@ -406,6 +537,37 @@ class LocalSettings {
   Future<List<String>> recentForums() async =>
       (await _preferences.getStringList('forums.recent') ?? <String>[])
           .toList();
+
+  Future<Map<String, double>> feedSessionOffsets() async {
+    try {
+      final raw = await _preferences.getString('feed.sessionOffsets.v1');
+      if (raw == null) return {};
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return {};
+      return {
+        for (final entry
+            in decoded.entries.toList().reversed.take(40).toList().reversed)
+          if (entry.key is String &&
+              entry.value is num &&
+              (entry.value as num).isFinite &&
+              entry.value >= 0)
+            entry.key as String: (entry.value as num).toDouble().clamp(0, 1e7),
+      };
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<void> setFeedSessionOffsets(Map<String, double> offsets) =>
+      _preferences.setString(
+        'feed.sessionOffsets.v1',
+        jsonEncode({
+          for (final entry
+              in offsets.entries.toList().reversed.take(40).toList().reversed)
+            if (entry.value.isFinite && entry.value >= 0)
+              entry.key: entry.value.clamp(0, 1e7),
+        }),
+      );
 
   Future<void> addRecentForum(String forum) async {
     final normalized = normalizeForumName(forum);

@@ -222,10 +222,12 @@ func authorFromMap(raw map[string]any) domain.Author {
 		profileURL = "https://www.zhihu.com/people/" + url.PathEscape(token)
 	}
 	return domain.Author{
-		Ref: domain.ProfileRef{Source: domain.SourceZhihu, ID: id, Token: token, URL: profileURL},
-		ID:  id, Name: textValue(raw["name"]),
-		Avatar:    firstString(raw["avatar_url"], raw["avatar_url_template"], raw["avatar"]),
-		Following: boolValue(raw["is_following"]),
+		Ref:         domain.ProfileRef{Source: domain.SourceZhihu, ID: id, Token: token, URL: profileURL},
+		ID:          id,
+		Name:        textValue(raw["name"]),
+		Avatar:      firstString(raw["avatar_url"], raw["avatar_url_template"], raw["avatar"]),
+		Description: textValue(firstValue(raw["headline"], raw["description"])),
+		Following:   boolValue(raw["is_following"]),
 	}
 }
 
@@ -233,6 +235,23 @@ func commentPageFromResponse(response map[string]any, kind, contentID, cursor st
 	page := domain.CommentPage{}
 	for _, raw := range sliceValue(response["data"]) {
 		comment := commentFromMap(mapValue(raw), kind, contentID, "")
+		if comment.Ref.ID != "" && comment.Body != "" {
+			page.Comments = append(page.Comments, comment)
+		}
+	}
+	paging := mapValue(response["paging"])
+	nextURL := strings.TrimSpace(stringValue(paging["next"]))
+	if parsed, err := url.Parse(nextURL); err == nil {
+		page.NextCursor = parsed.Query().Get("offset")
+	}
+	page.HasMore = !boolValue(paging["is_end"]) && page.NextCursor != "" && page.NextCursor != cursor
+	return page
+}
+
+func childCommentPageFromResponse(response map[string]any, kind, contentID, parentCommentID, cursor string) domain.CommentPage {
+	page := domain.CommentPage{}
+	for _, raw := range sliceValue(response["data"]) {
+		comment := commentFromMap(mapValue(raw), kind, contentID, parentCommentID)
 		if comment.Ref.ID != "" && comment.Body != "" {
 			page.Comments = append(page.Comments, comment)
 		}

@@ -154,7 +154,10 @@ void main() {
         home: Scaffold(
           body: SizedBox(
             width: 320,
-            child: FeedSourceStatusBar(controller: controller),
+            child: FeedSourceStatusBar(
+              controller: controller,
+              onOpenLogin: (_) {},
+            ),
           ),
         ),
       ),
@@ -214,6 +217,63 @@ void main() {
       expect(controller.sourceErrors, isEmpty);
     },
   );
+
+  testWidgets('manual refresh and source retry allow a slower WebView read', (
+    tester,
+  ) async {
+    tieba.nextBrowse = Completer<FeedPage>()
+      ..complete(FeedPage(items: [_item(SourceId.tieba, 'tieba-ready')]));
+    xhs.nextBrowse = Completer<FeedPage>();
+    final refresh = controller.manualRefresh();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 3));
+    expect(controller.sourceErrors[SourceId.xhs], isNull);
+    xhs.nextBrowse!.complete(
+      FeedPage(items: [_item(SourceId.xhs, 'xhs-ready')]),
+    );
+    await tester.pump();
+    await refresh;
+    expect(controller.items.map((item) => item.ref.id), [
+      'tieba-ready',
+      'xhs-ready',
+    ]);
+
+    xhs.nextBrowse = Completer<FeedPage>();
+    final retry = controller.retrySource(SourceId.xhs);
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 3));
+    expect(controller.sourceErrors[SourceId.xhs], isNull);
+    xhs.nextBrowse!.complete(
+      FeedPage(items: [_item(SourceId.xhs, 'xhs-retry')]),
+    );
+    await tester.pump();
+    await retry;
+    expect(controller.items.last.ref.id, 'xhs-retry');
+  });
+
+  testWidgets('WebView pagination gets the same bounded read budget', (
+    tester,
+  ) async {
+    controller.source = SourceId.xhs;
+    xhs.nextBrowse = Completer<FeedPage>()
+      ..complete(
+        FeedPage(
+          items: [_item(SourceId.xhs, 'first')],
+          hasMore: true,
+          nextCursor: '1',
+        ),
+      );
+    await controller.refresh();
+    xhs.nextBrowse = Completer<FeedPage>();
+    final more = controller.loadMore();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 3));
+    expect(controller.paginationError, isNull);
+    xhs.nextBrowse!.complete(FeedPage(items: [_item(SourceId.xhs, 'second')]));
+    await tester.pump();
+    await more;
+    expect(controller.items.map((item) => item.ref.id), ['first', 'second']);
+  });
 
   test(
     'duplicate page preserves explicit retry instead of declaring the end',
@@ -280,6 +340,42 @@ void main() {
       expect(await settings.savedItems(), hasLength(1));
     },
   );
+
+  test(
+    'account change during a read releases source status and permits retry',
+    () async {
+      controller.source = SourceId.xhs;
+      final oldRead = xhs.nextBrowse = Completer<FeedPage>();
+      final refresh = controller.refresh();
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.sourceLoading, contains(SourceId.xhs));
+      await controller.accountChanged(SourceId.xhs);
+      expect(controller.sourceLoading, isEmpty);
+      oldRead.complete(FeedPage(items: [_item(SourceId.xhs, 'old-account')]));
+      await refresh;
+      expect(controller.items, isEmpty);
+      xhs.nextBrowse = Completer<FeedPage>()
+        ..complete(FeedPage(items: [_item(SourceId.xhs, 'new-account')]));
+      await controller.retrySource(SourceId.xhs);
+      expect(controller.items.single.ref.id, 'new-account');
+    },
+  );
+
+  testWidgets('WebView read budget remains bounded and ignores late results', (
+    tester,
+  ) async {
+    controller.source = SourceId.xhs;
+    xhs.nextBrowse = Completer<FeedPage>();
+    final refresh = controller.manualRefresh();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 6));
+    await refresh;
+    expect(controller.sourceErrors[SourceId.xhs], contains('6.0 秒'));
+    expect(controller.loading, isFalse);
+    xhs.nextBrowse!.complete(FeedPage(items: [_item(SourceId.xhs, 'late')]));
+    await tester.pump();
+    expect(controller.items, isEmpty);
+  });
 
   for (final source in <SourceId>[SourceId.xhs, SourceId.tieba]) {
     test(

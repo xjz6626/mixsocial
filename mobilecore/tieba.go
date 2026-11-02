@@ -123,6 +123,22 @@ func (t *Tieba) FollowingForumsWithRequest(requestID string) (string, error) {
 	return encode(forums, err)
 }
 
+func (t *Tieba) FollowingForumDetailsWithRequest(requestID string) (string, error) {
+	provider := t.snapshot()
+	ctx, finish := t.begin(requestID)
+	defer finish()
+	forums, err := provider.FollowingForumDetails(ctx)
+	return encode(forums, err)
+}
+
+func (t *Tieba) FollowingAuthorsWithRequest(requestID, cursor string) (string, error) {
+	provider := t.snapshot()
+	ctx, finish := t.begin(requestID)
+	defer finish()
+	page, err := provider.FollowingAuthors(ctx, cursor)
+	return encode(page, err)
+}
+
 func (t *Tieba) FollowWithRequest(requestID, refJSON string, value bool) error {
 	ref, err := relationshipRef(refJSON, domain.SourceTieba)
 	if err != nil {

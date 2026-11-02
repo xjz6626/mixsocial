@@ -3,15 +3,14 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
-import 'package:video_player/video_player.dart';
 import 'package:mixsocial_core/mixsocial_core.dart';
-import 'package:webview_flutter/webview_flutter.dart';
 
 import 'app_controller.dart';
 import 'comment_composer.dart';
 import 'comment_drafts.dart';
 import 'design_system.dart';
 import 'detail_content_tools.dart';
+import 'detail_media_screens.dart';
 import 'feed_widgets.dart';
 import 'forum_screen.dart';
 import 'media_preview_screen.dart';
@@ -103,6 +102,7 @@ class _DetailScreenState extends State<DetailScreen> {
   final Set<String> _longReplies = {};
   bool _offlineCancelled = false;
   bool _offlineSaving = false;
+  bool _showBackToTop = false;
 
   Future<void> _downloadOffline() async {
     final detail = _detail;
@@ -359,6 +359,12 @@ class _DetailScreenState extends State<DetailScreen> {
   }
 
   void _loadMoreNearEnd() {
+    if (_scrollController.hasClients) {
+      final shouldShowTop = _scrollController.offset > 680;
+      if (shouldShowTop != _showBackToTop && mounted) {
+        setState(() => _showBackToTop = shouldShowTop);
+      }
+    }
     if (!_restoringPosition &&
         _paginationError == null &&
         _error == null &&
@@ -976,7 +982,11 @@ class _DetailScreenState extends State<DetailScreen> {
     final value = !_following;
     await _runAction(
       () async {
-        final warning = await widget.controller.follow(_item.author.ref, value);
+        final warning = await widget.controller.follow(
+          _item.author.ref,
+          value,
+          author: _item.author,
+        );
         if (!mounted) return;
         setState(() => _following = value);
         _showMessage(warning ?? (value ? '已关注' : '已取消关注'));
@@ -1045,7 +1055,7 @@ class _DetailScreenState extends State<DetailScreen> {
       context,
       MaterialPageRoute<void>(
         builder: (_) =>
-            _TiebaInteractionScreen(controller: widget.controller, item: _item),
+            TiebaInteractionScreen(controller: widget.controller, item: _item),
       ),
     );
   }
@@ -1068,24 +1078,44 @@ class _DetailScreenState extends State<DetailScreen> {
     widget.controller.requestSearchNavigation(SourceId.xhs, topic);
   }
 
+  List<MediaItem> _allBodyImages(FeedDetail? detail) {
+    final seen = <String>{};
+    final htmlImages = detail == null || detail.contentHtml.isEmpty
+        ? const <MediaItem>[]
+        : parseReadingBlocks(detail.contentHtml)
+              .where((block) => block.kind == 'image' && block.media != null)
+              .map((block) => block.media!)
+              .toList();
+    return <MediaItem>[
+          ...htmlImages,
+          ..._item.media.where((m) => m.kind == 'image'),
+        ]
+        .where((m) => m.fullImageUrl.isNotEmpty && seen.add(m.fullImageUrl))
+        .toList();
+  }
+
   void _openImage(SourceId source, MediaItem media, {List<MediaItem>? items}) {
-    Navigator.push<void>(
-      context,
-      MaterialPageRoute<void>(
-        builder: (_) => MediaPreviewScreen(
-          source: source,
-          media: media,
-          mediaItems: items ?? _item.media,
-        ),
-      ),
+    final gallery = items ?? _allBodyImages(_detail);
+    unawaited(
+      openMediaPreview(context, source: source, media: media, images: gallery),
     );
   }
 
   void _openFloorReplies(FeedComment comment) {
-    Navigator.push<void>(
-      context,
-      MaterialPageRoute<void>(
-        builder: (_) => _FloorRepliesScreen(
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      clipBehavior: Clip.antiAlias,
+      builder: (_) => DraggableScrollableSheet(
+        initialChildSize: .82,
+        minChildSize: .45,
+        maxChildSize: .95,
+        expand: false,
+        snap: true,
+        builder: (_, scrollController) => _FloorRepliesScreen(
+          scrollController: scrollController,
           controller: widget.controller,
           contentRef: _item.ref,
           comment: comment,
@@ -1475,7 +1505,7 @@ class _DetailScreenState extends State<DetailScreen> {
                     onOpenVideo: (MediaItem media) => Navigator.push<void>(
                       context,
                       MaterialPageRoute<void>(
-                        builder: (_) => _VideoScreen(
+                        builder: (_) => VideoScreen(
                           controller: widget.controller,
                           item: _item,
                           media: media,
@@ -1490,8 +1520,7 @@ class _DetailScreenState extends State<DetailScreen> {
                   body: detail?.body ?? _item.summary,
                   contentHtml: detail?.contentHtml ?? '',
                   showMedia: !widget.controller.hideMedia,
-                  onImage: (media) =>
-                      _openImage(_item.ref.source, media, items: _item.media),
+                  onImage: (media) => _openImage(_item.ref.source, media),
                   following: _following,
                   canFollow: _canFollow,
                   working: _working,
@@ -1599,55 +1628,76 @@ class _DetailScreenState extends State<DetailScreen> {
                   ),
                 ),
               ],
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 20, 16, 10),
-                  child: Row(
-                    children: <Widget>[
-                      Text(
-                        '评论',
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        '${comments.length}',
-                        style: Theme.of(context).textTheme.labelLarge,
-                      ),
-                      const Spacer(),
-                      if (tiebaThread)
-                        TextButton(
-                          onPressed: _loading ? null : _choosePage,
-                          child: Text(
-                            _totalPages > 0
-                                ? '$_currentPage/$_totalPages 页'
-                                : '第 $_currentPage 页',
-                          ),
-                        ),
-                      if (_onlyOriginalPoster)
-                        const Chip(
-                          visualDensity: VisualDensity.compact,
-                          label: Text('只看楼主'),
-                        ),
-                      if (_reverse) ...<Widget>[
-                        const SizedBox(width: 6),
-                        const Chip(
-                          visualDensity: VisualDensity.compact,
-                          label: Text('倒序'),
-                        ),
-                      ],
-                    ],
+              PinnedHeaderSliver(
+                child: _CommentsHeader(
+                  commentCount: comments.length,
+                  tiebaThread: tiebaThread,
+                  currentPage: _currentPage,
+                  totalPages: _totalPages,
+                  onlyOriginalPoster: _onlyOriginalPoster,
+                  reverse: _reverse,
+                  loading: _loading,
+                  onChoosePage: _choosePage,
+                  onToggleOnlyOriginalPoster: () => unawaited(
+                    _setThreadView(onlyOriginalPoster: !_onlyOriginalPoster),
                   ),
+                  onToggleReverse: () =>
+                      unawaited(_setThreadView(reverse: !_reverse)),
                 ),
               ),
               if (tiebaThread &&
                   _previousReading != null &&
-                  _item.stats.comments > _previousReading!.replyCount &&
-                  _previousReading!.replyCount > 0)
+                  (_previousReading!.floor > 0 ||
+                      _item.stats.comments > _previousReading!.replyCount))
                 SliverToBoxAdapter(
                   child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Text(
-                      '回复数比上次打开多 ${_item.stats.comments - _previousReading!.replyCount} 条',
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                    child: Card(
+                      color: Theme.of(context).colorScheme.secondaryContainer,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
+                        ),
+                        child: Row(
+                          children: <Widget>[
+                            Icon(
+                              Icons.bookmark_added_outlined,
+                              size: 18,
+                              color: Theme.of(
+                                context,
+                              ).colorScheme.onSecondaryContainer,
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                _item.stats.comments >
+                                            _previousReading!.replyCount &&
+                                        _previousReading!.replyCount > 0
+                                    ? '回复数比上次打开多 ${_item.stats.comments - _previousReading!.replyCount} 条${_previousReading!.floor > 0 ? '（上次读到 ${_previousReading!.floor} 楼）' : ''}'
+                                    : '上次读到第 ${_previousReading!.floor} 楼',
+                                style: Theme.of(context).textTheme.bodySmall
+                                    ?.copyWith(
+                                      color: Theme.of(
+                                        context,
+                                      ).colorScheme.onSecondaryContainer,
+                                    ),
+                              ),
+                            ),
+                            if (_previousReading!.floor > 0 &&
+                                !_reverse &&
+                                !_onlyOriginalPoster)
+                              TextButton(
+                                key: const Key('continue-thread-banner-button'),
+                                onPressed: _continueThread,
+                                style: TextButton.styleFrom(
+                                  visualDensity: VisualDensity.compact,
+                                ),
+                                child: const Text('继续追楼'),
+                              ),
+                          ],
+                        ),
+                      ),
                     ),
                   ),
                 ),
@@ -1686,11 +1736,11 @@ class _DetailScreenState extends State<DetailScreen> {
                           comment.ref.id,
                         ),
                         onLike: () => _likeComment(comment),
-                        onReply: () => _reply(comment),
-                        onOpenImage: (MediaItem media) => _openImage(
+                        onReply: _reply,
+                        onOpenImage: (media, images) => _openImage(
                           comment.ref.source,
                           media,
-                          items: comment.media,
+                          items: images,
                         ),
                         readingPreferences: _readingPreferences,
                         onTopicTap: _item.ref.source == SourceId.xhs
@@ -1756,6 +1806,24 @@ class _DetailScreenState extends State<DetailScreen> {
           ],
         ),
       ),
+      floatingActionButton: _showBackToTop
+          ? FloatingActionButton.small(
+              key: const Key('detail-back-to-top-fab'),
+              tooltip: '返回顶部',
+              onPressed: () {
+                if (_scrollController.hasClients) {
+                  unawaited(
+                    _scrollController.animateTo(
+                      0,
+                      duration: const Duration(milliseconds: 280),
+                      curve: Curves.easeOutCubic,
+                    ),
+                  );
+                }
+              },
+              child: const Icon(Icons.vertical_align_top_rounded),
+            )
+          : null,
       bottomNavigationBar: _InteractionBar(
         item: _item,
         working: _working,
@@ -1818,17 +1886,34 @@ class _MediaCarouselState extends State<_MediaCarousel> {
   @override
   Widget build(BuildContext context) {
     final media = widget.item.media;
+    final first = media.firstOrNull;
+    final current = _page < media.length ? media[_page] : first;
+    final ratio = (first?.aspectRatio ?? 1.0).clamp(0.72, 1.45);
     return AspectRatio(
-      aspectRatio: 1,
+      aspectRatio: ratio,
       child: Stack(
         fit: StackFit.expand,
         children: <Widget>[
           PageView.builder(
             itemCount: media.length,
-            onPageChanged: (int value) => setState(() => _page = value),
+            onPageChanged: (int value) {
+              setState(() => _page = value);
+              if (value + 1 < media.length &&
+                  media[value + 1].kind != 'video') {
+                unawaited(
+                  MediaCacheInfo.prefetchMedia(
+                    media[value + 1],
+                    widget.item.ref.source,
+                    quality: MediaImageQuality.detail,
+                    maxDimension: 2560,
+                  ),
+                );
+              }
+            },
             itemBuilder: (BuildContext context, int index) {
               final item = media[index];
               final imageUrl = item.fullImageUrl;
+              final isLong = item.isLongImage;
               return Material(
                 color: Theme.of(context).colorScheme.surfaceContainerHighest,
                 child: InkWell(
@@ -1843,7 +1928,10 @@ class _MediaCarouselState extends State<_MediaCarousel> {
                           media: item,
                           source: widget.item.ref.source,
                           quality: MediaImageQuality.detail,
-                          fit: BoxFit.contain,
+                          fit: isLong ? BoxFit.cover : BoxFit.contain,
+                          alignment: isLong
+                              ? Alignment.topCenter
+                              : Alignment.center,
                           maxDimension: 2560,
                           errorBuilder: (context, error, stackTrace) =>
                               const _MediaUnavailable(),
@@ -1885,6 +1973,16 @@ class _MediaCarouselState extends State<_MediaCarousel> {
               child: Chip(
                 visualDensity: VisualDensity.compact,
                 label: Text('${_page + 1}/${media.length}'),
+              ),
+            ),
+          if (current != null && (current.isLongImage || current.isGif))
+            Positioned(
+              right: 12,
+              bottom: 12,
+              child: IgnorePointer(
+                child: MediaCornerBadge(
+                  label: current.isGif ? 'GIF · 点按放大' : '长图 · 点按展开全文',
+                ),
               ),
             ),
         ],
@@ -2101,6 +2199,100 @@ void _reconcileCommentLikes(
   }
 }
 
+class _CommentsHeader extends StatelessWidget {
+  const _CommentsHeader({
+    required this.commentCount,
+    required this.tiebaThread,
+    required this.currentPage,
+    required this.totalPages,
+    required this.onlyOriginalPoster,
+    required this.reverse,
+    required this.loading,
+    required this.onChoosePage,
+    required this.onToggleOnlyOriginalPoster,
+    required this.onToggleReverse,
+  });
+
+  final int commentCount;
+  final bool tiebaThread;
+  final int currentPage;
+  final int totalPages;
+  final bool onlyOriginalPoster;
+  final bool reverse;
+  final bool loading;
+  final VoidCallback onChoosePage;
+  final VoidCallback onToggleOnlyOriginalPoster;
+  final VoidCallback onToggleReverse;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Material(
+      color: Theme.of(context).scaffoldBackgroundColor,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 56),
+        child: SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Row(
+              children: <Widget>[
+                Text('评论', style: Theme.of(context).textTheme.titleMedium),
+                const SizedBox(width: 6),
+                Text(
+                  '$commentCount',
+                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(width: 16),
+                if (tiebaThread) ...<Widget>[
+                  FilterChip(
+                    key: const Key('sticky-only-lz-chip'),
+                    visualDensity: VisualDensity.compact,
+                    showCheckmark: false,
+                    selected: onlyOriginalPoster,
+                    onSelected: loading
+                        ? null
+                        : (_) => onToggleOnlyOriginalPoster(),
+                    label: const Text('只看楼主', style: TextStyle(fontSize: 12)),
+                  ),
+                  const SizedBox(width: 6),
+                  FilterChip(
+                    key: const Key('sticky-reverse-chip'),
+                    visualDensity: VisualDensity.compact,
+                    showCheckmark: false,
+                    selected: reverse,
+                    onSelected: loading ? null : (_) => onToggleReverse(),
+                    label: Text(
+                      reverse ? '倒序' : '正序',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  TextButton(
+                    key: const Key('sticky-page-button'),
+                    onPressed: loading ? null : onChoosePage,
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                    ),
+                    child: Text(
+                      totalPages > 0
+                          ? '$currentPage/$totalPages 页'
+                          : '第 $currentPage 页',
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _CommentTile extends StatelessWidget {
   const _CommentTile({
     required this.controller,
@@ -2124,8 +2316,8 @@ class _CommentTile extends StatelessWidget {
   final String originalPosterId;
   final FeedDensity density;
   final bool canReply;
-  final VoidCallback onReply;
-  final ValueChanged<MediaItem> onOpenImage;
+  final ValueChanged<FeedComment> onReply;
+  final void Function(MediaItem media, List<MediaItem> images) onOpenImage;
   final VoidCallback? onOpenReplies;
   final String? repliesLabel;
   final ValueChanged<String>? onTopicTap;
@@ -2133,6 +2325,92 @@ class _CommentTile extends StatelessWidget {
   final bool likeWorking;
   final VoidCallback? onLike;
   final ReadingPreferences readingPreferences;
+
+  Future<void> _showCommentActions(
+    BuildContext context, {
+    FeedComment? target,
+  }) async {
+    final selected = target ?? comment;
+    unawaited(HapticFeedback.selectionClick());
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (sheetContext) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              ListTile(
+                leading: const Icon(Icons.copy_rounded),
+                title: const Text('复制评论内容'),
+                onTap: () => Navigator.pop(sheetContext, 'copy'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.format_quote),
+                title: const Text('复制带作者与楼层的引用'),
+                onTap: () => Navigator.pop(sheetContext, 'quote'),
+              ),
+              if (controller.supportsProfile(selected.ref.source) &&
+                  selected.author.ref.isIdentifiable)
+                ListTile(
+                  leading: const Icon(Icons.person_outline),
+                  title: const Text('查看作者主页'),
+                  onTap: () => Navigator.pop(sheetContext, 'profile'),
+                ),
+              if (canReply)
+                ListTile(
+                  leading: const Icon(Icons.reply_rounded),
+                  title: Text('回复 ${selected.author.name}'),
+                  onTap: () => Navigator.pop(sheetContext, 'reply'),
+                ),
+              if (hasAuthorIdentity(selected.author))
+                ListTile(
+                  leading: const Icon(Icons.manage_accounts_outlined),
+                  title: const Text('关注或屏蔽该作者'),
+                  onTap: () => Navigator.pop(sheetContext, 'author'),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!context.mounted || action == null) return;
+    if (action == 'copy' || action == 'quote') {
+      try {
+        await Clipboard.setData(
+          ClipboardData(
+            text: action == 'copy'
+                ? selected.body
+                : '${selected.author.name}${selected.floor > 0 ? '（${selected.floor}楼）' : ''}：${selected.body}',
+          ),
+        );
+      } catch (_) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(const SnackBar(content: Text('复制失败，请重试')));
+        }
+        return;
+      }
+      if (context.mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('评论已复制')));
+      }
+    } else if (action == 'reply') {
+      onReply(selected);
+    } else if (action == 'profile') {
+      Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) =>
+              ProfileScreen(controller: controller, author: selected.author),
+        ),
+      );
+    } else if (action == 'author') {
+      await showAuthorActions(context, controller, selected.author);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -2191,21 +2469,26 @@ class _CommentTile extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 4),
-                SocialRichText(
-                  text: comment.body,
-                  source: comment.ref.source,
-                  style: TextStyle(
-                    fontSize: readingPreferences.fontSize,
-                    height: readingPreferences.lineHeight,
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: canReply ? () => onReply(comment) : null,
+                  onLongPress: () => _showCommentActions(context),
+                  child: SocialRichText(
+                    text: comment.body,
+                    source: comment.ref.source,
+                    style: TextStyle(
+                      fontSize: readingPreferences.fontSize,
+                      height: readingPreferences.lineHeight,
+                    ),
+                    onTopicTap: onTopicTap,
                   ),
-                  onTopicTap: onTopicTap,
                 ),
                 if (comment.media.isNotEmpty) ...<Widget>[
                   const SizedBox(height: 8),
                   _CommentMediaStrip(
                     media: comment.media,
                     source: comment.ref.source,
-                    onOpenImage: onOpenImage,
+                    onOpenImage: (media) => onOpenImage(media, comment.media),
                   ),
                 ],
                 if (comment.replies.isNotEmpty ||
@@ -2227,13 +2510,9 @@ class _CommentTile extends StatelessWidget {
                             Padding(
                               padding: const EdgeInsets.only(bottom: 5),
                               child: GestureDetector(
-                                onLongPress: hasAuthorIdentity(reply.author)
-                                    ? () => showAuthorActions(
-                                        context,
-                                        controller,
-                                        reply.author,
-                                      )
-                                    : null,
+                                onTap: canReply ? () => onReply(reply) : null,
+                                onLongPress: () =>
+                                    _showCommentActions(context, target: reply),
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: <Widget>[
@@ -2259,7 +2538,8 @@ class _CommentTile extends StatelessWidget {
                                       _CommentMediaStrip(
                                         media: reply.media,
                                         source: reply.ref.source,
-                                        onOpenImage: onOpenImage,
+                                        onOpenImage: (media) =>
+                                            onOpenImage(media, reply.media),
                                         dimension: 68,
                                       ),
                                     ],
@@ -2325,7 +2605,10 @@ class _CommentTile extends StatelessWidget {
                       ),
                     if (canReply) ...<Widget>[
                       const SizedBox(width: 12),
-                      TextButton(onPressed: onReply, child: const Text('回复')),
+                      TextButton(
+                        onPressed: () => onReply(comment),
+                        child: const Text('回复'),
+                      ),
                     ],
                   ],
                 ),
@@ -2343,7 +2626,7 @@ class _CommentMediaStrip extends StatelessWidget {
     required this.media,
     required this.source,
     required this.onOpenImage,
-    this.dimension = 92,
+    this.dimension = 96,
   });
 
   final List<MediaItem> media;
@@ -2352,44 +2635,135 @@ class _CommentMediaStrip extends StatelessWidget {
   final double dimension;
 
   @override
-  Widget build(BuildContext context) => SizedBox(
-    height: dimension,
-    child: ListView.separated(
-      scrollDirection: Axis.horizontal,
-      itemCount: media.length,
-      separatorBuilder: (_, _) => const SizedBox(width: 6),
-      itemBuilder: (BuildContext context, int index) {
-        final item = media[index];
-        return Semantics(
-          button: true,
-          label: '查看评论图片 ${index + 1}',
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: Material(
-              color: Theme.of(context).colorScheme.surfaceContainerHighest,
-              child: InkWell(
-                onTap: () => onOpenImage(item),
-                child: SizedBox.square(
-                  dimension: dimension,
-                  child: SourceNetworkImage(
-                    url: item.previewImageUrl,
-                    source: source,
-                    fit: BoxFit.cover,
-                    maxDimension: 512,
-                    semanticLabel: '评论图片 ${index + 1}',
-                    errorBuilder: (_, _, _) => const ColoredBox(
-                      color: Colors.transparent,
-                      child: Icon(Icons.broken_image_outlined),
+  Widget build(BuildContext context) {
+    if (media.length == 1) {
+      final item = media.first;
+      final isLong = item.isLongImage;
+      final ratio = item.aspectRatio.clamp(0.68, 1.8);
+      final tag = item.isGif
+          ? 'GIF'
+          : isLong
+          ? '长图'
+          : '';
+      return Align(
+        alignment: Alignment.centerLeft,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: dimension * 2.1,
+            maxHeight: dimension * 2.1,
+          ),
+          child: Semantics(
+            button: true,
+            label: '查看评论图片 1',
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: Material(
+                color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                child: InkWell(
+                  onTap: () => onOpenImage(item),
+                  child: AspectRatio(
+                    aspectRatio: ratio,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: <Widget>[
+                        SourceNetworkImage(
+                          url: item.previewImageUrl,
+                          fallbackUrls: mediaImageCandidates(
+                            item,
+                            source,
+                            MediaImageQuality.thumbnail,
+                          ),
+                          source: source,
+                          fit: BoxFit.cover,
+                          alignment: isLong
+                              ? Alignment.topCenter
+                              : Alignment.center,
+                          maxDimension: 720,
+                          semanticLabel: '评论图片 1',
+                          errorBuilder: (_, _, _) => const ColoredBox(
+                            color: Colors.transparent,
+                            child: Icon(Icons.broken_image_outlined),
+                          ),
+                        ),
+                        if (tag.isNotEmpty)
+                          Positioned(
+                            right: 6,
+                            bottom: 6,
+                            child: MediaCornerBadge(label: tag),
+                          ),
+                      ],
                     ),
                   ),
                 ),
               ),
             ),
           ),
-        );
-      },
-    ),
-  );
+        ),
+      );
+    }
+    return SizedBox(
+      height: dimension,
+      child: ListView.separated(
+        scrollDirection: Axis.horizontal,
+        itemCount: media.length,
+        separatorBuilder: (_, _) => const SizedBox(width: 6),
+        itemBuilder: (BuildContext context, int index) {
+          final item = media[index];
+          final tag = item.isGif
+              ? 'GIF'
+              : item.isLongImage
+              ? '长图'
+              : '';
+          return Semantics(
+            button: true,
+            label: '查看评论图片 ${index + 1}',
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: Material(
+                color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                child: InkWell(
+                  onTap: () => onOpenImage(item),
+                  child: SizedBox.square(
+                    dimension: dimension,
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: <Widget>[
+                        SourceNetworkImage(
+                          url: item.previewImageUrl,
+                          fallbackUrls: mediaImageCandidates(
+                            item,
+                            source,
+                            MediaImageQuality.thumbnail,
+                          ),
+                          source: source,
+                          fit: BoxFit.cover,
+                          alignment: item.isLongImage
+                              ? Alignment.topCenter
+                              : Alignment.center,
+                          maxDimension: 512,
+                          semanticLabel: '评论图片 ${index + 1}',
+                          errorBuilder: (_, _, _) => const ColoredBox(
+                            color: Colors.transparent,
+                            child: Icon(Icons.broken_image_outlined),
+                          ),
+                        ),
+                        if (tag.isNotEmpty)
+                          Positioned(
+                            right: 5,
+                            bottom: 5,
+                            child: MediaCornerBadge(label: tag),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
 }
 
 class _FloorRepliesScreen extends StatefulWidget {
@@ -2404,6 +2778,7 @@ class _FloorRepliesScreen extends StatefulWidget {
     required this.onCommentLikeStatusChanged,
     required this.drafts,
     required this.readingPreferences,
+    this.scrollController,
   });
 
   final MixsocialController controller;
@@ -2416,13 +2791,15 @@ class _FloorRepliesScreen extends StatefulWidget {
   final ValueChanged<Object?> onCommentLikeStatusChanged;
   final CommentDraftStore drafts;
   final ReadingPreferences readingPreferences;
+  final ScrollController? scrollController;
 
   @override
   State<_FloorRepliesScreen> createState() => _FloorRepliesScreenState();
 }
 
 class _FloorRepliesScreenState extends State<_FloorRepliesScreen> {
-  final ScrollController _scrollController = ScrollController();
+  late final ScrollController _scrollController =
+      widget.scrollController ?? ScrollController();
   Map<String, FeedComment> get _commentLikeUpdates => widget.commentLikeUpdates;
   Set<String> get _pendingCommentLikes => widget.pendingCommentLikes;
   late List<FeedComment> _replies = widget.controller.prepareComments(
@@ -2493,19 +2870,24 @@ class _FloorRepliesScreenState extends State<_FloorRepliesScreen> {
   void initState() {
     super.initState();
     widget.controller.addListener(_relationshipsChanged);
-    _scrollController.addListener(() {
-      if (_error == null && _scrollController.position.extentAfter < 420) {
-        unawaited(_loadMore());
-      }
-    });
+    _scrollController.addListener(_onScroll);
     unawaited(_load());
   }
 
   @override
   void dispose() {
     widget.controller.removeListener(_relationshipsChanged);
-    _scrollController.dispose();
+    _scrollController.removeListener(_onScroll);
+    if (widget.scrollController == null) _scrollController.dispose();
     super.dispose();
+  }
+
+  void _onScroll() {
+    if (_error == null &&
+        _scrollController.hasClients &&
+        _scrollController.position.extentAfter < 420) {
+      unawaited(_loadMore());
+    }
   }
 
   Future<void> _load() async {
@@ -2601,12 +2983,8 @@ class _FloorRepliesScreenState extends State<_FloorRepliesScreen> {
     MediaItem media, {
     List<MediaItem> items = const <MediaItem>[],
   }) {
-    Navigator.push<void>(
-      context,
-      MaterialPageRoute<void>(
-        builder: (_) =>
-            MediaPreviewScreen(source: source, media: media, mediaItems: items),
-      ),
+    unawaited(
+      openMediaPreview(context, source: source, media: media, images: items),
     );
   }
 
@@ -2642,7 +3020,7 @@ class _FloorRepliesScreenState extends State<_FloorRepliesScreen> {
         await Navigator.push<void>(
           context,
           MaterialPageRoute<void>(
-            builder: (_) => _TiebaInteractionScreen(
+            builder: (_) => TiebaInteractionScreen(
               controller: widget.controller,
               item: FeedItem(
                 ref: widget.contentRef,
@@ -2681,6 +3059,7 @@ class _FloorRepliesScreenState extends State<_FloorRepliesScreen> {
         .toList();
     return Scaffold(
       appBar: AppBar(
+        leading: const BackButton(),
         title: Text(
           widget.comment.floor > 0 ? '${widget.comment.floor}楼的回复' : '楼中楼回复',
         ),
@@ -2707,11 +3086,11 @@ class _FloorRepliesScreenState extends State<_FloorRepliesScreen> {
                   canLike: _canLikeComment,
                   likeWorking: _pendingCommentLikes.contains(parent.ref.id),
                   onLike: () => _likeComment(parent),
-                  onReply: () => _reply(widget.comment),
-                  onOpenImage: (MediaItem media) => _openImage(
+                  onReply: _reply,
+                  onOpenImage: (media, images) => _openImage(
                     widget.comment.ref.source,
                     media,
-                    items: widget.comment.media,
+                    items: images,
                   ),
                   onTopicTap: widget.comment.ref.source == SourceId.xhs
                       ? (String topic) => widget.controller
@@ -2762,11 +3141,11 @@ class _FloorRepliesScreenState extends State<_FloorRepliesScreen> {
                     replies[index].ref.id,
                   ),
                   onLike: () => _likeComment(replies[index]),
-                  onReply: () => _reply(replies[index]),
-                  onOpenImage: (MediaItem media) => _openImage(
+                  onReply: _reply,
+                  onOpenImage: (media, images) => _openImage(
                     replies[index].ref.source,
                     media,
-                    items: replies[index].media,
+                    items: images,
                   ),
                   onTopicTap: replies[index].ref.source == SourceId.xhs
                       ? (String topic) => widget.controller
@@ -2965,321 +3344,6 @@ class _DetailFailure extends StatelessWidget {
       message: error,
       actionLabel: '重新加载',
       onAction: onRetry,
-    );
-  }
-}
-
-class _TiebaInteractionScreen extends StatefulWidget {
-  const _TiebaInteractionScreen({required this.controller, required this.item});
-
-  final MixsocialController controller;
-  final FeedItem item;
-
-  @override
-  State<_TiebaInteractionScreen> createState() =>
-      _TiebaInteractionScreenState();
-}
-
-class _TiebaInteractionScreenState extends State<_TiebaInteractionScreen> {
-  WebViewController? _webController;
-  Object? _error;
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(_load());
-  }
-
-  Future<void> _load() async {
-    if (mounted) {
-      setState(() {
-        _webController = null;
-        _error = null;
-      });
-    }
-    try {
-      final controller = await widget.controller.tieba.interactionController(
-        widget.item.ref,
-      );
-      if (mounted) setState(() => _webController = controller);
-    } catch (error) {
-      if (mounted) setState(() => _error = error);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final controller = _webController;
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('贴吧官方页面互动'),
-        actions: <Widget>[
-          IconButton(
-            tooltip: '刷新网页',
-            onPressed: controller?.reload,
-            icon: const Icon(Icons.refresh_rounded),
-          ),
-        ],
-      ),
-      body: Column(
-        children: <Widget>[
-          MaterialBanner(
-            content: const Text('点赞、发表评论和回复由贴吧官方页面完成；应用内收藏仍保存在本机。'),
-            actions: <Widget>[
-              TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('返回阅读'),
-              ),
-            ],
-          ),
-          Expanded(
-            child: _error != null
-                ? AppStateView(
-                    icon: Icons.public_off_rounded,
-                    title: '贴吧页面打开失败',
-                    message: safeSourceMessage(_error!),
-                    actionLabel: '重试',
-                    onAction: _load,
-                  )
-                : controller == null
-                ? const Center(child: CircularProgressIndicator())
-                : WebViewWidget(
-                    key: const Key('tieba-interaction-webview'),
-                    controller: controller,
-                  ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _VideoScreen extends StatefulWidget {
-  const _VideoScreen({
-    required this.controller,
-    required this.item,
-    required this.media,
-  });
-
-  final MixsocialController controller;
-  final FeedItem item;
-  final MediaItem media;
-
-  @override
-  State<_VideoScreen> createState() => _VideoScreenState();
-}
-
-class _VideoScreenState extends State<_VideoScreen> {
-  VideoPlayerController? _playerController;
-  bool _loading = true;
-  bool _webFallback = false;
-  Object? _error;
-
-  bool get _usesContentPage =>
-      _webFallback ||
-      (widget.media.url.isEmpty && widget.item.ref.source == SourceId.xhs);
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(_prepare());
-  }
-
-  @override
-  void dispose() {
-    unawaited(_playerController?.dispose());
-    super.dispose();
-  }
-
-  Future<void> _prepare() async {
-    try {
-      if (_usesContentPage) {
-        await widget.controller.xhs.openContentPage(widget.item.ref);
-      } else {
-        final playerController = await _initializeNativePlayer();
-        if (!mounted) {
-          await playerController.dispose();
-          return;
-        }
-        setState(() => _playerController = playerController);
-      }
-    } catch (error) {
-      if (widget.item.ref.source == SourceId.xhs && !_webFallback) {
-        try {
-          await widget.controller.xhs.openContentPage(widget.item.ref);
-          if (mounted) {
-            setState(() {
-              _webFallback = true;
-              _error = null;
-            });
-          }
-        } catch (fallbackError) {
-          if (mounted) setState(() => _error = fallbackError);
-        }
-      } else if (mounted) {
-        setState(() => _error = error);
-      }
-    } finally {
-      if (mounted) setState(() => _loading = false);
-    }
-  }
-
-  Future<VideoPlayerController> _initializeNativePlayer() async {
-    final preferred = mediaUri(widget.media.url, preferHttps: true);
-    final original = mediaUri(widget.media.url);
-    if (preferred == null) throw StateError('当前内容没有有效的可播放地址');
-    final attempts = <({Uri uri, Map<String, String> headers})>[
-      (
-        uri: preferred,
-        headers: mediaRequestHeaders(widget.item.ref.source, video: true),
-      ),
-      (uri: preferred, headers: const <String, String>{}),
-      if (original != null && original != preferred)
-        (
-          uri: original,
-          headers: mediaRequestHeaders(widget.item.ref.source, video: true),
-        ),
-    ];
-    Object? lastError;
-    for (final attempt in attempts) {
-      final playerController = VideoPlayerController.networkUrl(
-        attempt.uri,
-        httpHeaders: attempt.headers,
-      );
-      try {
-        await playerController.initialize();
-        await playerController.play();
-        return playerController;
-      } on Object catch (error) {
-        lastError = error;
-        await playerController.dispose();
-      }
-    }
-    throw StateError('视频播放器初始化失败：$lastError');
-  }
-
-  Future<void> _retry() async {
-    final previous = _playerController;
-    _playerController = null;
-    await previous?.dispose();
-    if (!mounted) return;
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
-    await _prepare();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final player = _playerController;
-    final child = _usesContentPage
-        ? widget.controller.xhs.webView(key: const Key('xhs-content-webview'))
-        : player == null
-        ? const SizedBox.expand()
-        : _VideoPlayerSurface(controller: player);
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: AppBar(
-        foregroundColor: Colors.white,
-        backgroundColor: Colors.black,
-        title: const Text('视频'),
-      ),
-      body: Stack(
-        children: <Widget>[
-          Positioned.fill(child: child),
-          if (_loading) const Center(child: CircularProgressIndicator()),
-          if (_error != null)
-            Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Text(
-                      safeSourceMessage(_error!),
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(color: Colors.white),
-                    ),
-                    const SizedBox(height: 16),
-                    FilledButton.icon(
-                      onPressed: () => unawaited(_retry()),
-                      icon: const Icon(Icons.refresh),
-                      label: const Text('重试播放'),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
-class _VideoPlayerSurface extends StatelessWidget {
-  const _VideoPlayerSurface({required this.controller});
-
-  final VideoPlayerController controller;
-
-  @override
-  Widget build(BuildContext context) {
-    return ValueListenableBuilder<VideoPlayerValue>(
-      valueListenable: controller,
-      builder: (BuildContext context, VideoPlayerValue value, Widget? child) {
-        final ratio = value.aspectRatio > 0 ? value.aspectRatio : 16 / 9;
-        return Center(
-          child: AspectRatio(
-            aspectRatio: ratio,
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () => unawaited(
-                value.isPlaying ? controller.pause() : controller.play(),
-              ),
-              child: Stack(
-                fit: StackFit.expand,
-                children: <Widget>[
-                  VideoPlayer(controller),
-                  if (value.isBuffering)
-                    const Center(child: CircularProgressIndicator()),
-                  if (!value.isPlaying && !value.isBuffering)
-                    const Center(
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: Colors.black54,
-                          shape: BoxShape.circle,
-                        ),
-                        child: Padding(
-                          padding: EdgeInsets.all(12),
-                          child: Icon(
-                            Icons.play_arrow_rounded,
-                            color: Colors.white,
-                            size: 46,
-                          ),
-                        ),
-                      ),
-                    ),
-                  Positioned(
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    child: VideoProgressIndicator(
-                      controller,
-                      allowScrubbing: true,
-                      padding: const EdgeInsets.symmetric(vertical: 10),
-                      colors: const VideoProgressColors(
-                        playedColor: Colors.redAccent,
-                        bufferedColor: Colors.white38,
-                        backgroundColor: Colors.white24,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
-      },
     );
   }
 }
