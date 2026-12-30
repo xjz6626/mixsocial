@@ -67,6 +67,72 @@ void main() {
     }
   }
 
+  testWidgets('body renders before comments and reuses the open note', (
+    tester,
+  ) async {
+    var reads = 0;
+    web.result = (script) {
+      expectSync(script, xhsDetailScript('note', ''));
+      reads++;
+      return jsonEncode({
+        'ref': {'source': 'xhs', 'id': 'note'},
+        'body': '正文',
+        'location': '江苏',
+        'stats': {'comments': 2},
+        'comments': [
+          if (reads >= 4) {'id': 'c', 'body': '第一条', 'location': '广东'},
+          if (reads >= 5) {'id': 'd', 'body': '第二条'},
+        ],
+        'hasMore': reads == 4,
+        'nextCursor': reads == 4 ? 'next' : '',
+      });
+    };
+    final first = source.detail(note);
+    await tester.pump();
+    expect(reads, 1);
+    expect(detail.commands, isNot(contains(xhsLoadMoreCommentsScript)));
+    final body = await first;
+    expect(body.body, '正文');
+    expect(body.item.location, '江苏');
+    expect(body.commentsPending, isTrue);
+    expect(body.nextCursor, 'initial-comments');
+    final pending = source.detailPage(note, cursor: body.nextCursor);
+    await tester.pump();
+    expect(reads, 2);
+    expect(detail.commands, contains(xhsLoadMoreCommentsScript));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(reads, 3);
+    await tester.pump(const Duration(milliseconds: 100));
+    final initial = await pending;
+    expect(initial.commentsPending, isFalse);
+    expect(initial.comments.single.location, '广东');
+    expect(initial.nextCursor, 'next');
+    final last = await source.detailPage(note, cursor: initial.nextCursor);
+    expect(last.comments, hasLength(2));
+    expect(last.hasMore, isFalse);
+    expect(detail.requests, hasLength(1));
+    expect(list.requests, isEmpty);
+  });
+
+  testWidgets('following waits for changed feed IDs with adaptive polling', (
+    tester,
+  ) async {
+    var snapshots = 0;
+    web.result = (script) {
+      if (script == xhsFeedIdsScript) return ++snapshots < 3 ? 'old' : 'new';
+      if (script == xhsActivateChannelScript('关注')) return true;
+      expectSync(script, xhsFeedScript);
+      return '{"items":[{"ref":{"source":"xhs","id":"new"}}]}';
+    };
+    final pending = source.browse(FeedChannel.following);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(list.scripts, isNot(contains(xhsFeedScript)));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect((await pending).items.single.ref.id, 'new');
+    expect(detail.requests, isEmpty);
+  });
+
   test('both controllers restrict navigation to HTTPS Xiaohongshu', () async {
     for (final controller in web.controllers) {
       for (final url in [

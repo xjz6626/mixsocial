@@ -232,6 +232,19 @@ class MixsocialCore {
     await _channel.invokeMethod<void>('zhihu.clearCredential');
   }
 
+  static Future<({int bytes, int fileCount})> cacheStats() async {
+    final stats = await _channel.invokeMapMethod<String, int>(
+      'media.cacheStats',
+    );
+    if (stats case {'bytes': final bytes, 'fileCount': final count}) {
+      return (bytes: bytes, fileCount: count);
+    }
+    throw const FormatException('无效的图片缓存统计');
+  }
+
+  static Future<void> clearDiskCache() =>
+      _channel.invokeMethod<void>('media.clearDiskCache');
+
   static int _imageSequence = 0;
 
   static String newImageRequestId() =>

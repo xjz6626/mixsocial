@@ -7,18 +7,77 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
+// A session owns one entry, including its in-flight request. Detaching it
+// invalidates the cache without letting an old fetch repopulate it.
+type forumDirectory struct {
+	ready   chan struct{}
+	cancel  context.CancelFunc
+	expires time.Time
+	names   []string
+	err     error
+}
+
+// Caller holds sessionMu. Stop fetching subsequent directory pages as well.
+func (p *Provider) invalidateDirectoryLocked() {
+	if entry := p.directory; entry != nil && entry.cancel != nil {
+		entry.cancel()
+	}
+	p.directory = nil
+}
+
 func (p *Provider) followedForumNames(ctx context.Context) ([]string, error) {
-	session, err := p.sessionSnapshot()
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if session.BDUSS == "" {
-		return nil, fmt.Errorf("贴吧尚未登录")
+	p.sessionMu.Lock()
+	session := p.session
+	if p.sessionErr != nil || session.BDUSS == "" {
+		err := p.sessionErr
+		p.sessionMu.Unlock()
+		if err == nil {
+			err = fmt.Errorf("贴吧尚未登录")
+		}
+		return nil, err
 	}
+	entry := p.directory
+	if entry != nil && (entry.expires.IsZero() || time.Now().Before(entry.expires)) {
+		p.sessionMu.Unlock()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-entry.ready:
+			return slices.Clone(entry.names), entry.err
+		}
+	}
+	fetchCtx, cancel := context.WithCancel(ctx)
+	entry = &forumDirectory{ready: make(chan struct{}), cancel: cancel}
+	p.directory = entry
+	p.sessionMu.Unlock()
+
+	names, err := p.fetchForumNames(fetchCtx, session)
+	cancel()
+	p.sessionMu.Lock()
+	entry.cancel = nil
+	if p.directory != entry {
+		names, err = nil, context.Canceled
+	} else if err != nil {
+		p.directory = nil
+	} else {
+		entry.expires = time.Now().Add(5 * time.Minute)
+	}
+	entry.names, entry.err = names, err
+	close(entry.ready)
+	p.sessionMu.Unlock()
+	return slices.Clone(names), err
+}
+
+func (p *Provider) fetchForumNames(ctx context.Context, session sessionData) ([]string, error) {
 	names := make([]string, 0, 200)
 	seen := make(map[string]struct{}, 200)
 	const maxPages = 25 // 5,000 forums, above TiebaLite's documented 3,000+ use case.

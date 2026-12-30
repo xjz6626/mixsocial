@@ -9,6 +9,7 @@ import 'local_database.dart';
 import 'library_recovery.dart';
 import 'library_organizer.dart';
 import 'models.dart';
+import 'source_diagnostics.dart';
 
 class LocalSettings {
   LocalSettings(this._preferences, [this._database]);
@@ -27,11 +28,16 @@ class LocalSettings {
     preferences: _preferences,
     database: _database,
   );
+  static const _readLaterClean = 'storage.recovery.readLater.clean.v1';
   Future<void> _readLaterWrites = Future<void>.value();
   Future<void>? _relationshipWrites;
   Future<void>? _filterWrites;
 
   bool get databaseEnabled => _database != null;
+
+  Future<void> runMaintenance() async {
+    await _database?.runMaintenance();
+  }
 
   Future<void> _writeRelationship(Future<void> Function() action) {
     final write = (_relationshipWrites ?? Future<void>.value()).then(
@@ -79,17 +85,24 @@ class LocalSettings {
     }
     final settings = LocalSettings(selectedPreferences, selectedDatabase);
     await settings._migrateLegacyStorage();
-    await settings._migrateReadLater();
     if (selectedDatabase != null) {
-      await settings._historyRecovery.reconcile(selectedDatabase);
-      await settings._savedRecovery.reconcile(selectedDatabase);
+      await Future.wait([
+        settings._migrateReadLater(),
+        settings._historyRecovery.reconcile(selectedDatabase),
+        settings._savedRecovery.reconcile(selectedDatabase),
+      ]);
     }
-    await migrateContentPreferences(selectedPreferences, [
-      ...await settings.historyItems(),
-      ...await settings.savedItems(),
-      ...await settings.readLaterItems(),
-      if (selectedDatabase != null) ...await selectedDatabase.organizedItems(),
-    ]);
+    await migrateStoredContentPreferences(
+      selectedPreferences,
+      () async => [
+        ...await settings.historyItems(),
+        ...await settings.savedItems(),
+        ...await settings.readLaterItems(),
+        if (selectedDatabase != null)
+          ...await selectedDatabase.organizedItems(),
+      ],
+      recoveryOnly: selectedDatabase == null,
+    );
     return settings;
   }
 
@@ -283,21 +296,31 @@ class LocalSettings {
         );
       });
 
+  Future<List<String>> historyItemKeys() async {
+    final database = _database;
+    if (database != null) return database.historyItemKeys();
+    return (await historyItems()).map((item) => item.key).toList();
+  }
+
+  Future<List<String>> savedItemKeys() async {
+    final database = _database;
+    if (database != null) return database.savedItemKeys();
+    return (await savedItems()).map((item) => item.key).toList();
+  }
+
   Future<List<FeedItem>> historyItems() =>
       _database?.historyItems() ?? _historyRecovery.read();
 
   Future<void> addHistory(FeedItem item) async {
     final database = _database;
     if (database == null) return _historyRecovery.addHistory(item);
-    await database.addHistory(item);
-    await _historyRecovery.snapshot(database);
+    await _historyRecovery.commit(database, () => database.addHistory(item));
   }
 
   Future<void> clearHistory() async {
     final database = _database;
     if (database == null) return _historyRecovery.clearHistory();
-    await database.clearHistory();
-    await _historyRecovery.snapshot(database);
+    await _historyRecovery.commit(database, database.clearHistory);
   }
 
   Future<List<FeedItem>> savedItems() =>
@@ -316,8 +339,7 @@ class LocalSettings {
   Future<void> setSaved(FeedItem item, bool value) async {
     final database = _database;
     if (database == null) return _savedRecovery.setSaved(item, value);
-    await database.setSaved(item, value);
-    await _savedRecovery.snapshot(database);
+    await _savedRecovery.commit(database, () => database.setSaved(item, value));
   }
 
   Future<List<FeedItem>> readLaterItems() async {
@@ -341,6 +363,7 @@ class LocalSettings {
     // so rapid taps on different cards cannot overwrite one another.
     final write = _readLaterWrites.then((_) async {
       final state = await _readReadLaterState();
+      await _preferences.setBool(_readLaterClean, false);
       final database = _database;
       if (database != null) {
         // Establish SQLite as authoritative before committing a change. If this
@@ -467,6 +490,10 @@ class LocalSettings {
   Future<void> _migrateReadLater() async {
     final database = _database;
     if (database == null) return;
+    if (await _preferences.getBool(_readLaterClean) == true &&
+        await _preferences.containsKey('library.readLaterState.v1')) {
+      return;
+    }
     final state = await _readReadLaterState();
     if (!state.sqliteAuthoritative) {
       // Replay only actual fallback edits. An older recovery snapshot cannot
@@ -478,6 +505,7 @@ class LocalSettings {
       await _writeReadLaterState(
         _ReadLaterState(items: await database.readLaterItems()),
       );
+      await _preferences.setBool(_readLaterClean, true);
       return;
     }
     await _backupReadLater(database);
@@ -541,9 +569,10 @@ class LocalSettings {
       await _writeReadLaterState(
         _ReadLaterState(items: await database.readLaterItems()),
       );
-    } catch (_) {
-      // SQLite has already committed. A failed recovery-copy refresh must not
-      // report the action as failed or mark an older copy for reimport.
+      await _preferences.setBool(_readLaterClean, true);
+    } catch (error) {
+      // SQLite has committed. Retry the dirty recovery copy at startup.
+      sourceDiagnostics.record(SourceId.all, '缓存写入', error);
     }
   }
 }

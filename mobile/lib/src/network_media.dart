@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -43,9 +42,10 @@ Uri? mediaUri(String rawUrl, {bool preferHttps = false}) {
   if (uri == null || !uri.hasScheme || uri.host.isEmpty) return null;
   if (uri.userInfo.isNotEmpty) return null;
   if (uri.scheme != 'http' && uri.scheme != 'https') return null;
-  return preferHttps && uri.scheme == 'http'
-      ? uri.replace(scheme: 'https')
-      : uri;
+  final normalized = uri.removeFragment();
+  return preferHttps && normalized.scheme == 'http'
+      ? normalized.replace(scheme: 'https')
+      : normalized;
 }
 
 String xhsOriginalImageUrl(String rawUrl) {
@@ -68,20 +68,21 @@ String xhsOriginalImageUrl(String rawUrl) {
 List<String> mediaImageCandidates(
   MediaItem media,
   SourceId source,
-  MediaImageQuality quality,
-) {
+  MediaImageQuality quality, {
+  int? targetWidth,
+}) {
   final high = normalizeMediaUrl(media.fullImageUrl);
   final preview = normalizeMediaUrl(media.previewImageUrl);
+  final preferPreview =
+      quality == MediaImageQuality.thumbnail &&
+      (source != SourceId.xhs || targetWidth != null && targetWidth <= 360);
   final values = <String>[
+    if (preferPreview) preview,
     if (quality == MediaImageQuality.original && source == SourceId.xhs)
       xhsOriginalImageUrl(high),
-    // The website's preview is often only 360px wide. A higher decode limit
-    // cannot recover its detail on a 3x/4x phone display.
-    if (quality != MediaImageQuality.thumbnail || source == SourceId.xhs) high,
-    if (quality != MediaImageQuality.thumbnail || source == SourceId.xhs)
-      ...media.imageUrls.map(normalizeMediaUrl),
-    preview,
-    if (quality == MediaImageQuality.thumbnail) high,
+    high,
+    ...media.imageUrls.map(normalizeMediaUrl),
+    if (!preferPreview) preview,
   ];
   final seen = <String>{};
   return values.where((value) => value.isNotEmpty && seen.add(value)).toList();
@@ -112,6 +113,8 @@ class SourceNetworkImage extends StatefulWidget {
     this.errorBuilder,
     this.loadingBuilder,
     this.frameBuilder,
+    this.onImageSize,
+    this.fullResolution = false,
     this.filterQuality = FilterQuality.medium,
     this.maxDimension = 1600,
     this.semanticLabel,
@@ -127,6 +130,8 @@ class SourceNetworkImage extends StatefulWidget {
   final ImageErrorWidgetBuilder? errorBuilder;
   final ImageLoadingBuilder? loadingBuilder;
   final ImageFrameBuilder? frameBuilder;
+  final ValueChanged<Size>? onImageSize;
+  final bool fullResolution;
   final FilterQuality filterQuality;
   final int maxDimension;
   final String? semanticLabel;
@@ -139,6 +144,35 @@ class SourceNetworkImage extends StatefulWidget {
 class _SourceNetworkImageState extends State<SourceNetworkImage> {
   _NativeImageLoad? _load;
   late List<Uri> _uris;
+  late Future<Uint8List> _bytes;
+  int _candidate = 0;
+  ImageStream? _stream;
+  late final ImageStreamListener _sizeListener = ImageStreamListener((info, _) {
+    final size = Size(
+      info.image.width.toDouble(),
+      info.image.height.toDouble(),
+    );
+    info.dispose();
+    _stream!.removeListener(_sizeListener);
+    final stream = _stream;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _stream == stream) widget.onImageSize?.call(size);
+    });
+  });
+
+  Image _observe(Image image) {
+    if (widget.onImageSize != null) {
+      final stream = image.image.resolve(
+        createLocalImageConfiguration(context),
+      );
+      if (stream.key != _stream?.key) {
+        _stream?.removeListener(_sizeListener);
+        _stream = stream;
+        stream.addListener(_sizeListener);
+      }
+    }
+    return image;
+  }
 
   @override
   void initState() {
@@ -159,11 +193,15 @@ class _SourceNetworkImageState extends State<SourceNetworkImage> {
 
   @override
   void dispose() {
+    _stream?.removeListener(_sizeListener);
     _load?.release();
     super.dispose();
   }
 
   void _startLoad({bool evict = false}) {
+    if (evict && _load != null) {
+      _NativeImageCache.evict(widget.source, _uris[_candidate]);
+    }
     _uris = <String>[widget.url, ...widget.fallbackUrls]
         .map((value) => mediaUri(value, preferHttps: true))
         .whereType<Uri>()
@@ -176,16 +214,30 @@ class _SourceNetworkImageState extends State<SourceNetworkImage> {
       _load = null;
       return;
     }
-    final key = '${widget.source.id}:${widget.maxDimension}:${_uris.join('|')}';
-    if (!evict && _load?.key == key) return;
     _load?.release();
-    if (evict) _NativeImageCache.evict(key);
-    _load = _NativeImageCache.acquire(
-      key,
-      _uris,
+    _bytes = _tryCandidate(0);
+  }
+
+  Future<Uint8List> _tryCandidate(int index) {
+    _candidate = index;
+    final load = _load = _NativeImageCache.acquire(
+      _uris[index],
       widget.source,
       widget.maxDimension,
     );
+    if (index == _uris.length - 1 ||
+        load.bytes is SynchronousFuture<Uint8List>) {
+      return load.bytes;
+    }
+    return load.bytes.catchError((Object error, StackTrace trace) {
+      if (!mounted ||
+          _load != load ||
+          error is PlatformException && error.code == 'CANCELLED') {
+        Error.throwWithStackTrace(error, trace);
+      }
+      load.release();
+      return _tryCandidate(index + 1);
+    }, test: (error) => error is Exception);
   }
 
   Widget _memoryImage(BuildContext context, Uint8List bytes, double? width) {
@@ -194,19 +246,26 @@ class _SourceNetworkImageState extends State<SourceNetworkImage> {
         ? (size * ratio).ceil().clamp(1, widget.maxDimension)
         : null;
 
-    return Image.memory(
-      bytes,
-      width: widget.width,
-      height: widget.height,
-      cacheWidth: pixels(width),
-      cacheHeight: pixels(widget.height),
-      fit: widget.fit,
-      alignment: widget.alignment,
-      filterQuality: widget.filterQuality,
-      frameBuilder: widget.frameBuilder,
-      gaplessPlayback: true,
-      semanticLabel: widget.semanticLabel,
-      errorBuilder: _error,
+    final memory = MemoryImage(bytes);
+    return _observe(
+      Image(
+        image: widget.fullResolution
+            ? _zoomProvider(memory)
+            : ResizeImage.resizeIfNeeded(
+                pixels(width),
+                pixels(widget.height),
+                memory,
+              ),
+        width: widget.width,
+        height: widget.height,
+        fit: widget.fit,
+        alignment: widget.alignment,
+        filterQuality: widget.filterQuality,
+        frameBuilder: widget.frameBuilder,
+        gaplessPlayback: true,
+        semanticLabel: widget.semanticLabel,
+        errorBuilder: _error,
+      ),
     );
   }
 
@@ -224,8 +283,8 @@ class _SourceNetworkImageState extends State<SourceNetworkImage> {
     final load = _load;
     if (load != null) {
       return FutureBuilder<Uint8List>(
-        key: ObjectKey(load),
-        future: load.bytes,
+        key: ObjectKey(_bytes),
+        future: _bytes,
         builder: (BuildContext context, AsyncSnapshot<Uint8List> snapshot) {
           if (snapshot.hasData) {
             // Feed covers get tight constraints from StackFit.expand. Decode
@@ -269,23 +328,43 @@ class _SourceNetworkImageState extends State<SourceNetworkImage> {
     return _networkFallback(uris);
   }
 
-  Widget _networkFallback(List<Uri> uris, [int index = 0]) => Image.network(
-    uris[index].toString(),
-    headers: mediaRequestHeaders(widget.source),
-    width: widget.width,
-    height: widget.height,
-    fit: widget.fit,
-    alignment: widget.alignment,
-    filterQuality: widget.filterQuality,
-    frameBuilder: widget.frameBuilder,
-    gaplessPlayback: true,
-    semanticLabel: widget.semanticLabel,
-    errorBuilder: (context, error, stackTrace) {
-      if (index + 1 < uris.length) return _networkFallback(uris, index + 1);
-      return _error(context, StateError(safeSourceMessage(error)), stackTrace);
-    },
-    loadingBuilder: widget.loadingBuilder,
+  // Keep the native zoom budget, including for animated originals that
+  // bypass Android bitmap normalization. Preserve the intrinsic aspect ratio.
+  ImageProvider _zoomProvider(ImageProvider provider) => ResizeImage(
+    provider,
+    width: widget.maxDimension,
+    height: widget.maxDimension,
+    policy: ResizeImagePolicy.fit,
   );
+
+  Widget _networkFallback(List<Uri> uris, [int index = 0]) {
+    final network = NetworkImage(
+      uris[index].toString(),
+      headers: mediaRequestHeaders(widget.source),
+    );
+    return _observe(
+      Image(
+        image: widget.fullResolution ? _zoomProvider(network) : network,
+        width: widget.width,
+        height: widget.height,
+        fit: widget.fit,
+        alignment: widget.alignment,
+        filterQuality: widget.filterQuality,
+        frameBuilder: widget.frameBuilder,
+        gaplessPlayback: true,
+        semanticLabel: widget.semanticLabel,
+        errorBuilder: (context, error, stackTrace) {
+          if (index + 1 < uris.length) return _networkFallback(uris, index + 1);
+          return _error(
+            context,
+            StateError(safeSourceMessage(error)),
+            stackTrace,
+          );
+        },
+        loadingBuilder: widget.loadingBuilder,
+      ),
+    );
+  }
 
   Widget _error(BuildContext context, Object error, StackTrace? stackTrace) {
     final fallback =
@@ -343,6 +422,7 @@ class ProgressiveSourceNetworkImage extends StatefulWidget {
     this.filterQuality = FilterQuality.high,
     required this.maxDimension,
     this.previewMaxDimension = 960,
+    this.onImageSize,
     this.semanticLabel,
   });
 
@@ -357,6 +437,7 @@ class ProgressiveSourceNetworkImage extends StatefulWidget {
   final FilterQuality filterQuality;
   final int maxDimension;
   final int previewMaxDimension;
+  final ValueChanged<Size>? onImageSize;
   final String? semanticLabel;
 
   @override
@@ -367,6 +448,8 @@ class ProgressiveSourceNetworkImage extends StatefulWidget {
 class _ProgressiveSourceNetworkImageState
     extends State<ProgressiveSourceNetworkImage> {
   Key? _decoded;
+  Key? _previewKey;
+  Uint8List? _cachedPreview;
 
   @override
   Widget build(BuildContext context) {
@@ -388,26 +471,49 @@ class _ProgressiveSourceNetworkImageState
       preferHttps: true,
     )?.toString();
     final primary = candidates.first;
+    final key = ValueKey((
+      widget.source,
+      widget.maxDimension,
+      candidates.join('|'),
+    ));
+    final fullscreen = widget.quality == MediaImageQuality.original;
+    final primaryUri = mediaUri(primary, preferHttps: true);
+    if (_previewKey != key) {
+      _previewKey = key;
+      _decoded = null;
+      _cachedPreview = null;
+      if (fullscreen) {
+        for (final url in candidates) {
+          final uri = mediaUri(url, preferHttps: true);
+          if (uri == null) continue;
+          final cached = _NativeImageCache.peek(widget.source, uri);
+          if (cached == null) continue;
+          if (uri != primaryUri || cached.dimension < widget.maxDimension) {
+            _cachedPreview = cached.bytes;
+          } else {
+            _decoded = key;
+          }
+          break;
+        }
+      }
+    }
+    final separatePreview =
+        preview != null && preview != primaryUri?.toString();
     final progressive =
-        preview != null &&
-        preview != mediaUri(primary, preferHttps: true)?.toString();
+        _decoded != key && (separatePreview || _cachedPreview != null);
     final fallbackUrls = candidates
         .skip(1)
         .where(
           (url) =>
-              !progressive ||
+              !separatePreview ||
               mediaUri(url, preferHttps: true)?.toString() != preview,
         )
         .toList();
-    final key = ValueKey((
-      widget.source,
-      widget.maxDimension,
-      primary,
-      fallbackUrls.join('|'),
-    ));
     final image = SourceNetworkImage(
       key: key,
       url: primary,
+      fullResolution: fullscreen,
+      onImageSize: widget.onImageSize,
       fallbackUrls: fallbackUrls,
       source: widget.source,
       width: widget.width,
@@ -415,17 +521,25 @@ class _ProgressiveSourceNetworkImageState
       fit: widget.fit,
       alignment: widget.alignment,
       loadingBuilder: progressive ? (_, child, _) => child : null,
-      frameBuilder: !progressive || _decoded == key
+      frameBuilder: !progressive
           ? null
           : (context, child, frame, _) {
-              if (frame != null) {
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  if (context.mounted && mounted) {
-                    setState(() => _decoded = key);
+              if (frame == null) return const SizedBox.expand();
+              return TweenAnimationBuilder<double>(
+                tween: Tween(begin: 0, end: 1),
+                duration: const Duration(milliseconds: 150),
+                onEnd: () {
+                  if (mounted && _previewKey == key) {
+                    setState(() {
+                      _decoded = key;
+                      _cachedPreview = null;
+                    });
                   }
-                });
-              }
-              return child;
+                },
+                builder: (_, opacity, child) =>
+                    Opacity(opacity: opacity, child: child),
+                child: child,
+              );
             },
       errorBuilder: !progressive
           ? widget.errorBuilder
@@ -446,11 +560,17 @@ class _ProgressiveSourceNetworkImageState
       maxDimension: widget.maxDimension,
       semanticLabel: widget.semanticLabel,
     );
-    if (!progressive) return image;
     return Stack(
       fit: StackFit.expand,
       children: <Widget>[
-        if (_decoded != key)
+        if (_cachedPreview != null)
+          Image.memory(
+            _cachedPreview!,
+            fit: widget.fit,
+            alignment: widget.alignment,
+            errorBuilder: widget.errorBuilder,
+          )
+        else if (progressive && preview != null)
           SourceNetworkImage(
             url: preview,
             source: widget.source,
@@ -468,10 +588,13 @@ class _ProgressiveSourceNetworkImageState
   }
 }
 
+typedef _Variant = ({String url, int dimension});
+typedef _CachedImage = ({Uint8List bytes, int dimension});
+
 class _NativeImageLoad {
   _NativeImageLoad(this.key);
 
-  final String key;
+  final _Variant key;
   late final Future<Uint8List> bytes;
   int users = 1;
   String? _requestId;
@@ -483,73 +606,58 @@ class _NativeImageLoad {
     if (id != null) unawaited(MixsocialCore.cancelImageFetch(id));
   }
 
-  Future<Uint8List> _loadNativeWithFallback(
-    List<Uri> uris,
-    SourceId source,
-    int maxDimension,
-  ) async {
-    for (final uri in uris) {
-      // Retry a socket failure once. Policy errors and timeouts move directly
-      // to the next distinct HTTPS candidate.
-      for (var attempt = 0; attempt < 2; attempt++) {
-        final id = _requestId = MixsocialCore.newImageRequestId();
-        try {
-          return await MixsocialCore.fetchImage(
-            uri.toString(),
-            source: source.id,
-            requestId: id,
-            headers: mediaRequestHeaders(source),
-            maxDimension: maxDimension,
-          );
-        } on Exception catch (error) {
-          if (users == 0 ||
-              error is PlatformException && error.code == 'CANCELLED') {
-            rethrow;
-          }
-          if (attempt == 0 &&
-              error is PlatformException &&
-              error.code == 'IMAGE_DOWNLOAD_FAILED') {
-            continue;
-          }
-          if (uri == uris.last) rethrow;
-          break;
-        } finally {
-          _requestId = null;
+  Future<Uint8List> fetch(Uri uri, SourceId source) async {
+    for (var attempt = 0; ; attempt++) {
+      final id = _requestId = MixsocialCore.newImageRequestId();
+      try {
+        return await MixsocialCore.fetchImage(
+          uri.toString(),
+          source: source.id,
+          requestId: id,
+          headers: mediaRequestHeaders(source),
+          maxDimension: key.dimension,
+        );
+      } on PlatformException catch (error) {
+        if (users == 0 ||
+            attempt > 0 ||
+            error.code != 'IMAGE_DOWNLOAD_FAILED') {
+          rethrow;
         }
+      } finally {
+        _requestId = null;
       }
     }
-    throw StateError('无可用的媒体地址');
   }
 }
 
 class _NativeImageCache {
   static const int _maximumBytes = 48 * 1024 * 1024;
-  static final LinkedHashMap<String, Uint8List> _values =
-      LinkedHashMap<String, Uint8List>();
-  static final Map<String, _NativeImageLoad> _pending = {};
+  static final _values = <String, _CachedImage>{};
+  static final Map<_Variant, _NativeImageLoad> _pending = {};
   static int _currentBytes = 0;
 
-  static _NativeImageLoad acquire(
-    String key,
-    List<Uri> uris,
-    SourceId source,
-    int maxDimension,
-  ) {
-    final pending = _pending[key];
-    if (pending != null) {
-      pending.users++;
-      return pending;
+  static String _url(SourceId source, Uri uri) => '${source.id}:$uri';
+  static _CachedImage? peek(SourceId source, Uri uri) =>
+      _values[_url(source, uri)];
+
+  static _NativeImageLoad acquire(Uri uri, SourceId source, int maxDimension) {
+    final url = _url(source, uri);
+    final key = (url: url, dimension: maxDimension.clamp(256, 4096));
+    final cached = _values[url];
+    if (cached != null && cached.dimension >= key.dimension) {
+      _values.remove(url);
+      _values[url] = cached;
+      return _NativeImageLoad(key)..bytes = SynchronousFuture(cached.bytes);
     }
-    final load = _NativeImageLoad(key);
-    final cached = _values.remove(key);
-    if (cached != null) {
-      _values[key] = cached;
-      load.bytes = SynchronousFuture<Uint8List>(cached);
-      return load;
+    for (final pending in _pending.values) {
+      if (pending.key.url == url && pending.key.dimension >= key.dimension) {
+        pending.users++;
+        return pending;
+      }
     }
-    _pending[key] = load;
+    final load = _pending[key] = _NativeImageLoad(key);
     load.bytes = load
-        ._loadNativeWithFallback(uris, source, maxDimension)
+        .fetch(uri, source)
         .then((value) {
           if (_pending[key] == load) _put(key, value);
           return value;
@@ -568,27 +676,32 @@ class _NativeImageCache {
     _currentBytes = 0;
   }
 
-  static void evict(String key) {
-    final value = _values.remove(key);
-    if (value != null) _currentBytes -= value.lengthInBytes;
+  static void evict(SourceId source, Uri uri) => _remove(_url(source, uri));
+
+  static void _remove(String url) {
+    final value = _values.remove(url);
+    if (value != null) _currentBytes -= value.bytes.lengthInBytes;
   }
 
-  static void _put(String key, Uint8List value) {
-    if (value.lengthInBytes > _maximumBytes) return;
-    final previous = _values.remove(key);
-    if (previous != null) _currentBytes -= previous.lengthInBytes;
-    _values[key] = value;
+  static void _put(_Variant key, Uint8List value) {
+    if (value.lengthInBytes > _maximumBytes ||
+        (_values[key.url]?.dimension ?? 0) >= key.dimension) {
+      return;
+    }
+    _remove(key.url);
+    _values[key.url] = (bytes: value, dimension: key.dimension);
     _currentBytes += value.lengthInBytes;
-    while (_currentBytes > _maximumBytes && _values.isNotEmpty) {
-      final oldestKey = _values.keys.first;
-      final removed = _values.remove(oldestKey)!;
-      _currentBytes -= removed.lengthInBytes;
+    while (_currentBytes > _maximumBytes) {
+      _remove(_values.keys.first);
     }
   }
 }
 
-/// Counts decoded/native in-memory images only; does not touch sessions or data.
 class MediaCacheInfo {
+  static Future<({int bytes, int fileCount})> diskStats() =>
+      MixsocialCore.cacheStats();
+  static Future<void> clearDiskCache() => MixsocialCore.clearDiskCache();
+
   static int get nativeBytes => _NativeImageCache._currentBytes;
   static int get flutterBytes =>
       PaintingBinding.instance.imageCache.currentSizeBytes;

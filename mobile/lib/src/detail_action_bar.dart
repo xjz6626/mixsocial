@@ -384,6 +384,18 @@ Future<ReadingPreferences?> showDetailReadingPreferences(
   );
 }
 
+Text? detailLocation(BuildContext context, String location, Author author) {
+  final authorLocation = author.location;
+  if (location.isEmpty && authorLocation.isEmpty) return null;
+  final theme = Theme.of(context);
+  return Text(
+    location.isNotEmpty ? 'IP 属地：$location' : '作者 IP 属地：$authorLocation',
+    style: theme.textTheme.labelSmall?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    ),
+  );
+}
+
 class DetailHeader extends StatelessWidget {
   const DetailHeader({
     super.key,
@@ -438,11 +450,21 @@ class DetailHeader extends StatelessWidget {
                         AuthorAvatar(author: item.author, radius: 20),
                         const SizedBox(width: 10),
                         Expanded(
-                          child: Text(
-                            item.author.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context).textTheme.titleMedium,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                item.author.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.titleMedium,
+                              ),
+                              ?detailLocation(
+                                context,
+                                item.location,
+                                item.author,
+                              ),
+                            ],
                           ),
                         ),
                       ],
@@ -887,6 +909,7 @@ class _DetailAnswersState extends State<DetailAnswers> {
                 subtitle: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    ?detailLocation(context, answer.location, answer.author),
                     Text(
                       answer.summary,
                       maxLines: 4,

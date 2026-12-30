@@ -35,16 +35,17 @@ class XhsWebSession {
 
   void cancelRead() => _queue.cancelRead();
 
-  Future<void> configure() async {
+  Future<void> configure({bool blockNetworkImages = false}) async {
     await controller.setJavaScriptMode(JavaScriptMode.unrestricted);
     await controller.setUserAgent(_desktopUserAgent);
-    await controller.enableZoom(true);
+    await controller.enableZoom(!blockNetworkImages);
     await controller.setBackgroundColor(const Color(0xFFFFFFFF));
     final platform = controller.platform;
     if (platform is AndroidWebViewController) {
       await platform.setUseWideViewPort(true);
       await platform.setMixedContentMode(MixedContentMode.neverAllow);
-      await platform.setMediaPlaybackRequiresUserGesture(false);
+      // webview_flutter_android exposes no public network-image toggle.
+      await platform.setMediaPlaybackRequiresUserGesture(blockNetworkImages);
     }
     await controller.setNavigationDelegate(
       NavigationDelegate(
@@ -189,19 +190,30 @@ class XhsWebSession {
     }
   }
 
+  // Keep the existing wait budgets while probing early during hydration.
+  static Iterable<Duration> pollDelays(int budgetMs) sync* {
+    var delay = 50;
+    while (budgetMs > 0) {
+      final step = delay.clamp(1, budgetMs);
+      yield Duration(milliseconds: step);
+      budgetMs -= step;
+      delay = (delay * 2).clamp(50, 300);
+    }
+  }
+
   Future<String> waitForJson(String script, {int attempts = 24}) async {
-    for (var attempt = 0; attempt < attempts; attempt++) {
+    for (final delay in pollDelays(attempts * 300)) {
       final value = await scriptString(script);
       if (value.startsWith('{') || value.startsWith('[')) return value;
-      await _delay(const Duration(milliseconds: 300));
+      await _delay(delay);
     }
     throw TimeoutException('等待小红书页面数据超时');
   }
 
   Future<void> waitForBool(String script, {required String label}) async {
-    for (var attempt = 0; attempt < 16; attempt++) {
+    for (final delay in pollDelays(4800)) {
       if (await scriptBool(script)) return;
-      await _delay(const Duration(milliseconds: 300));
+      await _delay(delay);
     }
     throw StateError('$label失败');
   }

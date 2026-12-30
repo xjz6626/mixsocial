@@ -75,6 +75,18 @@ class _DetailScreenState extends State<DetailScreen> {
   bool _hasMore = false;
   String _nextCursor = '';
   int _requestGeneration = 0;
+  Future<FeedDetail>? _bodyRequest;
+  Future<FeedDetail>? _commentsRequest;
+  Future<void>? _initialComments;
+
+  void _cancelRequests() {
+    widget.controller.cancelDetail(_bodyRequest);
+    widget.controller.cancelDetail(_commentsRequest);
+    _bodyRequest = null;
+    _commentsRequest = null;
+    _initialComments = null;
+  }
+
   late bool _following = widget.controller.isFollowing(
     _item.author.ref,
     fallback: _item.author.following,
@@ -134,6 +146,7 @@ class _DetailScreenState extends State<DetailScreen> {
 
   @override
   void dispose() {
+    _cancelRequests();
     widget.controller.removeListener(_syncFollowing);
     _scrollController.dispose();
     super.dispose();
@@ -160,28 +173,33 @@ class _DetailScreenState extends State<DetailScreen> {
   }
 
   Future<void> _restoreReadingAndLoad() async {
-    ReadingState? previous;
+    final ref = _item.ref;
+    final loading = ref.source == SourceId.tieba ? null : _load();
     try {
-      previous = await _readingStore.get(_item.key);
-      if (!mounted) return;
-      _previousReading = previous;
-      final preferences = await _preferencesStore.read();
-      if (!mounted) return;
-      setState(() {
-        _readingPreferences = preferences;
-        _completed = previous?.completed ?? false;
-        _reverse = previous?.reverse ?? false;
-        _onlyOriginalPoster = previous?.onlyOriginalPoster ?? false;
-        if (_item.ref.source == SourceId.tieba && (previous?.page ?? 1) > 1) {
-          _pageCursor = '${previous!.page}';
-        }
-      });
+      await Future.wait<void>([
+        _readingStore.get(ref.key).then((previous) {
+          if (!mounted) return;
+          setState(() {
+            _previousReading = previous;
+            _completed = previous?.completed ?? false;
+            if (ref.source == SourceId.tieba) {
+              _reverse = previous?.reverse ?? false;
+              _onlyOriginalPoster = previous?.onlyOriginalPoster ?? false;
+              if ((previous?.page ?? 1) > 1) _pageCursor = '${previous!.page}';
+            }
+          });
+        }),
+        _preferencesStore.read().then((preferences) {
+          if (mounted) setState(() => _readingPreferences = preferences);
+        }),
+      ]);
     } catch (error) {
-      sourceDiagnostics.record(_item.ref.source, '读取阅读设置', error);
+      sourceDiagnostics.record(ref.source, '读取阅读设置', error);
     }
     if (!mounted) return;
-    await _load();
+    await (loading ?? _load());
     if (!mounted) return;
+    final previous = _previousReading;
     if (previous != null && _error == null) await _restorePosition(previous);
     if (!mounted) return;
     setState(() => _restoringPosition = false);
@@ -191,6 +209,10 @@ class _DetailScreenState extends State<DetailScreen> {
   Future<void> _restorePosition(ReadingState previous) async {
     if (previous.offset == 0 && previous.anchorId.isEmpty) return;
     final generation = _requestGeneration;
+    if (previous.anchorId.isNotEmpty && _initialComments != null) {
+      await _initialComments;
+      if (!mounted || generation != _requestGeneration) return;
+    }
     // Web cursors are session-dependent. Re-read a bounded number of pages to
     // locate the real comment instead of reusing a stale cursor or percentage.
     for (
@@ -373,8 +395,22 @@ class _DetailScreenState extends State<DetailScreen> {
     _scheduleReadingSave();
   }
 
+  bool _canPrefetchComments(ContentRef ref) {
+    if (ref.source != SourceId.zhihu || ref.id.isEmpty) return false;
+    return switch (ref.contentKind) {
+      'article' || 'pin' => true,
+      // contentKind also defaults untyped legacy refs to answer.
+      'answer' =>
+        ref.kind == 'answer' ||
+            ref.token == 'answer' ||
+            ref.url.contains('/answer/'),
+      _ => false,
+    };
+  }
+
   Future<void> _load() async {
     if (!mounted) return;
+    _cancelRequests();
     final generation = ++_requestGeneration;
     final likeSnapshot = _likes.snapshot();
     setState(() {
@@ -383,13 +419,23 @@ class _DetailScreenState extends State<DetailScreen> {
       _error = null;
       _paginationError = null;
     });
+    final ref = _item.ref;
+    final parallel = _canPrefetchComments(ref);
+    Future<AsyncSnapshot<FeedDetail>>? initialComments;
     try {
-      final detail = await widget.controller.detailPage(
-        _item.ref,
-        cursor: _pageCursor,
-        reverse: _reverse,
-        onlyOriginalPoster: _onlyOriginalPoster,
-      );
+      _bodyRequest = parallel
+          ? widget.controller.detail(ref)
+          : widget.controller.detailPage(
+              ref,
+              cursor: _pageCursor,
+              reverse: _reverse,
+              onlyOriginalPoster: _onlyOriginalPoster,
+            );
+      if (parallel) {
+        // Capture early failures immediately, even while the body is pending.
+        initialComments = _prefetchComments(ref);
+      }
+      final detail = await _bodyRequest!;
       if (!mounted || generation != _requestGeneration) return;
       setState(() {
         _detail = detail;
@@ -404,12 +450,9 @@ class _DetailScreenState extends State<DetailScreen> {
           _commentPages[comment.ref.id] = _currentPage;
         }
         _likes.reconcile(_comments, likeSnapshot);
-        _hasMore =
-            detail.commentsPending ||
-            (detail.hasMore && detail.nextCursor.isNotEmpty);
-        _nextCursor = detail.commentsPending
-            ? 'initial-comments'
-            : detail.nextCursor;
+        final pending = parallel || detail.commentsPending;
+        _hasMore = pending || (detail.hasMore && detail.nextCursor.isNotEmpty);
+        _nextCursor = pending ? 'initial-comments' : detail.nextCursor;
         if (detail.commentsError.isNotEmpty) {
           _paginationError = StateError(detail.commentsError);
         }
@@ -426,14 +469,33 @@ class _DetailScreenState extends State<DetailScreen> {
     } finally {
       if (mounted && generation == _requestGeneration) {
         setState(() => _loading = false);
-        if (_detail?.commentsPending == true && _error == null) {
-          unawaited(_loadMore());
+        if (_error != null) {
+          _cancelRequests();
+        } else if (parallel || _detail!.commentsPending) {
+          _initialComments = _loadMore(initialComments: initialComments);
         }
       }
     }
   }
 
-  Future<void> _loadMore() async {
+  Future<AsyncSnapshot<FeedDetail>> _prefetchComments(ContentRef ref) async {
+    try {
+      _commentsRequest = widget.controller.detailPage(
+        ref,
+        cursor: 'initial-comments',
+      );
+      return AsyncSnapshot.withData(
+        ConnectionState.done,
+        await _commentsRequest!,
+      );
+    } catch (error, stack) {
+      return AsyncSnapshot.withError(ConnectionState.done, error, stack);
+    }
+  }
+
+  Future<void> _loadMore({
+    Future<AsyncSnapshot<FeedDetail>>? initialComments,
+  }) async {
     if (!mounted ||
         _loading ||
         _loadingMore ||
@@ -448,12 +510,19 @@ class _DetailScreenState extends State<DetailScreen> {
       _paginationError = null;
     });
     try {
-      final page = await widget.controller.detailPage(
-        _item.ref,
-        cursor: cursor,
-        reverse: _reverse,
-        onlyOriginalPoster: _onlyOriginalPoster,
-      );
+      final FeedDetail page;
+      if (initialComments != null) {
+        page = (await initialComments).requireData;
+      } else {
+        _commentsRequest = widget.controller.detailPage(
+          _item.ref,
+          cursor: cursor,
+          reverse: _reverse,
+          onlyOriginalPoster: _onlyOriginalPoster,
+        );
+        page = await _commentsRequest!;
+      }
+      if (page.commentsError.isNotEmpty) throw StateError(page.commentsError);
       if (!mounted || generation != _requestGeneration) return;
       final seen = _comments.map((FeedComment item) => item.ref.id).toSet();
       setState(() {

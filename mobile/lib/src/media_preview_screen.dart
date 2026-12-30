@@ -1,9 +1,13 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
 
 import 'media_tools.dart';
 import 'models.dart';
 import 'network_media.dart';
+
+Object mediaHeroTag(SourceId source, MediaItem media) => (source, media);
 
 class MediaPreviewScreen extends StatefulWidget {
   const MediaPreviewScreen({
@@ -23,25 +27,47 @@ class MediaPreviewScreen extends StatefulWidget {
   State<MediaPreviewScreen> createState() => _MediaPreviewScreenState();
 }
 
-class _MediaPreviewScreenState extends State<MediaPreviewScreen> {
+class _MediaPreviewScreenState extends State<MediaPreviewScreen>
+    with TickerProviderStateMixin {
+  late final AnimationController _zoom =
+      AnimationController(
+        vsync: this,
+        duration: const Duration(milliseconds: 220),
+      )..addListener(() {
+        _transforms[_index].value = _tween.transform(
+          Curves.easeOutCubic.transform(_zoom.value),
+        );
+      });
+  late Matrix4Tween _tween;
+  late final _drag = AnimationController.unbounded(vsync: this);
+  late final List<ScrollController> _scrolls;
+  final _sizes = <int, Size>{};
+  final _pointers = <int>{};
+  bool _locked = false;
+  bool _chrome = true;
+  Offset _tap = Offset.zero;
+  Offset? _origin;
+  VelocityTracker? _velocity;
   late final List<MediaItem> _images;
   late final List<TransformationController> _transforms;
   late final PageController _pages;
   late int _index;
   bool _busy = false;
-  bool _zoomed = false;
 
   @override
   void initState() {
     super.initState();
     _images = widget.mediaItems.where((item) => item.kind != 'video').toList();
     if (_images.isEmpty) _images.add(widget.media);
-    final selected = _images.indexWhere((item) => item.url == widget.media.url);
+    final selected = _images.contains(widget.media)
+        ? _images.indexOf(widget.media)
+        : _images.indexWhere((item) => item.url == widget.media.url);
     _index = (widget.initialIndex ?? (selected < 0 ? 0 : selected)).clamp(
       0,
       _images.length - 1,
     );
     _pages = PageController(initialPage: _index);
+    _scrolls = List.generate(_images.length, (_) => ScrollController());
     _transforms = List.generate(
       _images.length,
       (_) => TransformationController(),
@@ -49,15 +75,19 @@ class _MediaPreviewScreenState extends State<MediaPreviewScreen> {
     for (var index = 0; index < _transforms.length; index++) {
       _transforms[index].addListener(() {
         if (!mounted || index != _index) return;
-        final zoomed = _transforms[index].value.getMaxScaleOnAxis() > 1.01;
-        if (_zoomed != zoomed) setState(() => _zoomed = zoomed);
+        _syncLock();
       });
     }
   }
 
   @override
   void dispose() {
+    _drag.dispose();
+    _zoom.dispose();
     _pages.dispose();
+    for (final scroll in _scrolls) {
+      scroll.dispose();
+    }
     for (final transform in _transforms) {
       transform.dispose();
     }
@@ -117,101 +147,313 @@ class _MediaPreviewScreenState extends State<MediaPreviewScreen> {
     if (action != null && mounted) await _action(action);
   }
 
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    backgroundColor: Colors.black,
-    appBar: AppBar(
-      foregroundColor: Colors.white,
-      backgroundColor: Colors.black,
-      title: Text(
-        _images.length > 1 ? '${_index + 1}/${_images.length}' : '查看图片',
+  TransformationController get _transform => _transforms[_index];
+  bool get _zoomed => _transform.value.getMaxScaleOnAxis() > 1.01;
+
+  void _syncLock() {
+    final lock =
+        _zoomed || _pointers.length >= 2 || (_locked && _pointers.isNotEmpty);
+    if (_locked != lock) setState(() => _locked = lock);
+  }
+
+  void _animateZoom(Offset anchor, double scale) {
+    final scene = _transform.toScene(anchor);
+    final target = scale == 1
+        ? Matrix4.identity()
+        : (Matrix4.identity()
+            ..translateByDouble(anchor.dx, anchor.dy, 0, 1)
+            ..scaleByDouble(scale, scale, 1, 1)
+            ..translateByDouble(-scene.dx, -scene.dy, 0, 1));
+    _tween = Matrix4Tween(begin: _transform.value, end: target);
+    _zoom.forward(from: 0);
+  }
+
+  void _reset() {
+    _zoom.stop();
+    _transform.value = Matrix4.identity();
+    final scroll = _scrolls[_index];
+    if (scroll.hasClients) scroll.jumpTo(0);
+  }
+
+  void _pointerDown(PointerDownEvent event) {
+    _zoom.stop();
+    _pointers.add(event.pointer);
+    _syncLock();
+    final scroll = _scrolls[_index];
+    if (_locked || scroll.hasClients && scroll.offset > 0) {
+      _origin = null;
+      _drag.value = 0;
+      return;
+    }
+    _drag.stop();
+    _origin = event.position - Offset(0, _drag.value);
+    _velocity = VelocityTracker.withKind(event.kind)
+      ..addPosition(event.timeStamp, event.position);
+  }
+
+  void _pointerMove(PointerMoveEvent event) {
+    final origin = _origin;
+    if (origin == null || _locked) return;
+    _velocity!.addPosition(event.timeStamp, event.position);
+    final delta = event.position - origin;
+    final long = _scrolls[_index].hasClients;
+    if (_drag.value == 0) {
+      if (delta.distance < kTouchSlop) return;
+      if (delta.dx.abs() >= delta.dy.abs() || long && delta.dy < 0) {
+        _origin = null;
+        return;
+      }
+    }
+    _drag.value = long && delta.dy < 0 ? 0 : delta.dy;
+  }
+
+  void _pointerEnd(PointerEvent event) {
+    _pointers.remove(event.pointer);
+    _syncLock();
+    if (_origin == null || _drag.value == 0) return;
+    _origin = null;
+    final speed = _velocity!.getVelocity().pixelsPerSecond.dy;
+    final height = MediaQuery.sizeOf(context).height;
+    if (event is PointerUpEvent &&
+        (_drag.value.abs() > height * .22 || speed * _drag.value.sign > 900) &&
+        Navigator.canPop(context)) {
+      Navigator.pop(context);
+      return;
+    }
+    _drag.animateWith(
+      SpringSimulation(
+        const SpringDescription(mass: 1, stiffness: 340, damping: 36),
+        _drag.value,
+        0,
+        0,
+        snapToEnd: true,
       ),
-      actions: [
-        IconButton(
-          tooltip: '复原图片',
-          onPressed: () => _transforms[_index].value = Matrix4.identity(),
-          icon: const Icon(Icons.fit_screen_rounded),
-        ),
-        IconButton(
-          tooltip: '保存图片',
-          onPressed: _busy ? null : () => _action(true),
-          icon: const Icon(Icons.download_outlined),
-        ),
-        IconButton(
-          tooltip: '分享图片',
-          onPressed: _busy ? null : () => _action(false),
-          icon: const Icon(Icons.share_outlined),
-        ),
-      ],
-      bottom: _busy
-          ? const PreferredSize(
-              preferredSize: Size.fromHeight(2),
-              child: LinearProgressIndicator(minHeight: 2),
-            )
-          : null,
-    ),
-    body: PageView.builder(
-      controller: _pages,
-      physics: _zoomed ? const NeverScrollableScrollPhysics() : null,
-      itemCount: _images.length,
-      onPageChanged: (index) => setState(() {
-        _index = index;
-        _zoomed = _transforms[index].value.getMaxScaleOnAxis() > 1.01;
-      }),
-      itemBuilder: (context, index) => LayoutBuilder(
-        builder: (context, constraints) {
-          final media = _images[index];
-          final viewport = Size(constraints.maxWidth, constraints.maxHeight);
-          final sourceSize = media.width > 0 && media.height > 0
-              ? Size(media.width.toDouble(), media.height.toDouble())
-              : viewport;
-          final fitted = applyBoxFit(
-            BoxFit.contain,
-            sourceSize,
-            viewport,
-          ).destination;
-          return GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onLongPress: _showActions,
-            onDoubleTap: () => _transforms[index].value = Matrix4.identity(),
-            child: InteractiveViewer(
-              key: index == _index
-                  ? const Key('media-preview-interactive-viewer')
-                  : ValueKey('media-preview-$index'),
-              transformationController: _transforms[index],
-              constrained: false,
-              alignment: Alignment.center,
-              boundaryMargin: EdgeInsets.all(viewport.longestSide * .25),
-              minScale: 1,
-              maxScale: 8,
-              panEnabled: true,
-              scaleEnabled: true,
-              trackpadScrollCausesScale: true,
-              child: SizedBox(
-                width: fitted.width,
-                height: fitted.height,
-                child: ProgressiveSourceNetworkImage(
-                  media: media,
-                  source: widget.source,
-                  quality: MediaImageQuality.original,
-                  width: fitted.width,
-                  height: fitted.height,
-                  fit: BoxFit.contain,
-                  maxDimension: 4096,
-                  previewMaxDimension: 1280,
-                  semanticLabel: '帖子图片，可双指缩放和拖动，长按保存或分享',
-                  errorBuilder: (_, _, _) => const Center(
-                    child: Icon(
-                      Icons.broken_image_outlined,
-                      color: Colors.white54,
-                      size: 54,
-                    ),
-                  ),
-                ),
+    );
+  }
+
+  Size _imageSize(int index, Size viewport) {
+    final media = _images[index];
+    if (media.width > 0 && media.height > 0) {
+      return Size(media.width.toDouble(), media.height.toDouble());
+    }
+    return _sizes[index] ?? viewport;
+  }
+
+  Widget _page(BuildContext context, int index) => LayoutBuilder(
+    builder: (context, constraints) {
+      final viewport = constraints.biggest;
+      final media = _images[index];
+      final source = _imageSize(index, viewport);
+      final height = viewport.width / source.aspectRatio;
+      final long = height > 1.5 * viewport.height;
+      final image = HeroMode(
+        enabled: index == _index,
+        child: Hero(
+          tag: mediaHeroTag(widget.source, media),
+          child: ProgressiveSourceNetworkImage(
+            media: media,
+            source: widget.source,
+            quality: MediaImageQuality.original,
+            fit: BoxFit.contain,
+            alignment: long ? Alignment.topCenter : Alignment.center,
+            maxDimension: 4096,
+            previewMaxDimension: 1280,
+            onImageSize: _sizes.containsKey(index)
+                ? null
+                : (size) {
+                    if (mounted && !_sizes.containsKey(index)) {
+                      setState(() => _sizes[index] = size);
+                    }
+                  },
+            semanticLabel: '帖子图片，可双指缩放和拖动，长按保存或分享',
+            errorBuilder: (_, _, _) => const Center(
+              child: Icon(
+                Icons.broken_image_outlined,
+                color: Colors.white54,
+                size: 54,
               ),
             ),
-          );
-        },
+          ),
+        ),
+      );
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onLongPress: _showActions,
+        onTap: () => setState(() => _chrome = !_chrome),
+        onDoubleTapDown: (details) => _tap = details.localPosition,
+        onDoubleTap: () => _animateZoom(_tap, _zoomed ? 1 : 2.75),
+        child: InteractiveViewer(
+          key: index == _index
+              ? const Key('media-preview-interactive-viewer')
+              : ValueKey('media-preview-$index'),
+          transformationController: _transforms[index],
+          constrained: false,
+          minScale: 1,
+          maxScale: 8,
+          trackpadScrollCausesScale: true,
+          child: SizedBox.fromSize(
+            size: viewport,
+            child: long
+                ? SingleChildScrollView(
+                    key: PageStorageKey('media-long-$index'),
+                    controller: _scrolls[index],
+                    physics: _locked
+                        ? const NeverScrollableScrollPhysics()
+                        : const ClampingScrollPhysics(),
+                    child: SizedBox(
+                      width: viewport.width,
+                      height: height,
+                      child: image,
+                    ),
+                  )
+                : image,
+          ),
+        ),
+      );
+    },
+  );
+
+  Widget _bar({required bool top, required List<Widget> children}) => Align(
+    alignment: top ? Alignment.topCenter : Alignment.bottomCenter,
+    child: IgnorePointer(
+      ignoring: !_chrome,
+      child: AnimatedOpacity(
+        key: Key(top ? 'media-top-bar' : 'media-bottom-bar'),
+        opacity: _chrome ? 1 : 0,
+        duration: const Duration(milliseconds: 180),
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: top ? Alignment.topCenter : Alignment.bottomCenter,
+              end: top ? Alignment.bottomCenter : Alignment.topCenter,
+              colors: const [Colors.black87, Colors.transparent],
+            ),
+          ),
+          child: SafeArea(
+            top: top,
+            bottom: !top,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: children,
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  void _originalSize() {
+    final viewport = MediaQuery.sizeOf(context);
+    final size = _sizes[_index] ?? _imageSize(_index, viewport);
+    final height = viewport.width / size.aspectRatio;
+    final width = height > viewport.height * 1.5
+        ? viewport.width
+        : applyBoxFit(BoxFit.contain, size, viewport).destination.width;
+    final scale = size.width / (width * MediaQuery.devicePixelRatioOf(context));
+    _animateZoom(viewport.center(Offset.zero), scale.clamp(1.0, 8.0));
+  }
+
+  @override
+  Widget build(BuildContext context) => AnnotatedRegion<SystemUiOverlayStyle>(
+    value: SystemUiOverlayStyle.light,
+    child: Scaffold(
+      backgroundColor: Colors.transparent,
+      body: IconTheme(
+        data: const IconThemeData(color: Colors.white),
+        child: AnimatedBuilder(
+          animation: _drag,
+          builder: (context, child) {
+            final progress =
+                (_drag.value.abs() / MediaQuery.sizeOf(context).height).clamp(
+                  0.0,
+                  1.0,
+                );
+            return ColoredBox(
+              color: Colors.black.withValues(alpha: 1 - progress),
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  Transform.translate(
+                    offset: Offset(0, _drag.value),
+                    child: Transform.scale(
+                      scale: 1 - progress * .22,
+                      child: child,
+                    ),
+                  ),
+                  _bar(
+                    top: true,
+                    children: [
+                      BackButton(color: Colors.white),
+                      Text(
+                        _images.length > 1
+                            ? '${_index + 1}/${_images.length}'
+                            : '查看图片',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 16,
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: '复原图片',
+                        onPressed: _reset,
+                        icon: const Icon(Icons.fit_screen_rounded),
+                      ),
+                    ],
+                  ),
+                  _bar(
+                    top: false,
+                    children: [
+                      TextButton(
+                        onPressed: _originalSize,
+                        child: const Text(
+                          '原图',
+                          style: TextStyle(color: Colors.white),
+                        ),
+                      ),
+                      const Spacer(),
+                      IconButton(
+                        tooltip: '保存图片',
+                        onPressed: _busy ? null : () => _action(true),
+                        icon: const Icon(Icons.download_outlined),
+                      ),
+                      IconButton(
+                        tooltip: '分享图片',
+                        onPressed: _busy ? null : () => _action(false),
+                        icon: const Icon(Icons.share_outlined),
+                      ),
+                    ],
+                  ),
+                  if (_busy)
+                    const Align(
+                      alignment: Alignment.bottomCenter,
+                      child: LinearProgressIndicator(minHeight: 2),
+                    ),
+                ],
+              ),
+            );
+          },
+          child: Listener(
+            onPointerDown: _pointerDown,
+            onPointerMove: _pointerMove,
+            onPointerUp: _pointerEnd,
+            onPointerCancel: _pointerEnd,
+            child: PageView.builder(
+              controller: _pages,
+              allowImplicitScrolling: true,
+              physics: _locked ? const NeverScrollableScrollPhysics() : null,
+              itemCount: _images.length,
+              onPageChanged: (index) {
+                _zoom.stop();
+                setState(() => _index = index);
+                _syncLock();
+              },
+              itemBuilder: _page,
+            ),
+          ),
+        ),
       ),
     ),
   );

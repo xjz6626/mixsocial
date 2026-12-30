@@ -35,6 +35,10 @@ class FeedMediaPreview extends StatelessWidget {
                       media,
                       item.ref.source,
                       MediaImageQuality.thumbnail,
+                      targetWidth:
+                          (constraints.maxWidth *
+                                  MediaQuery.devicePixelRatioOf(context))
+                              .ceil(),
                     );
               final actualRatio = media?.aspectRatio ?? ratio;
               // BoxFit.cover crops long images: size the decode for the visible

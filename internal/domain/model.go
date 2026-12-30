@@ -48,6 +48,7 @@ type ProfileRef struct {
 
 type Author struct {
 	Ref       ProfileRef `json:"ref"`
+	Location  string     `json:"location,omitempty"`
 	ID        string     `json:"id"`
 	Name      string     `json:"name"`
 	Avatar    string     `json:"avatar,omitempty"`
@@ -74,6 +75,7 @@ type Media struct {
 
 type Item struct {
 	Ref         Ref       `json:"ref"`
+	Location    string    `json:"location,omitempty"`
 	Title       string    `json:"title"`
 	Summary     string    `json:"summary,omitempty"`
 	Author      Author    `json:"author"`
@@ -87,6 +89,7 @@ type Item struct {
 
 type Comment struct {
 	Ref         Ref       `json:"ref"`
+	Location    string    `json:"location,omitempty"`
 	Author      Author    `json:"author"`
 	Body        string    `json:"body"`
 	PublishedAt time.Time `json:"publishedAt,omitempty"`

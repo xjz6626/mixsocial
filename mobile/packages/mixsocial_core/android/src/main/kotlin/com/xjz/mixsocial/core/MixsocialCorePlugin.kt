@@ -26,7 +26,7 @@ class MixsocialCorePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         executor = Executors.newCachedThreadPool()
-        images = MediaImageLoader()
+        images = MediaImageLoader(ImageDiskCache(binding.applicationContext.cacheDir.resolve("mixsocial_images")))
         attached = true
         channel = MethodChannel(binding.binaryMessenger, "mixsocial/core")
         channel.setMethodCallHandler(this)
@@ -111,7 +111,6 @@ class MixsocialCorePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     private fun dispatch(call: MethodCall, result: MethodChannel.Result) {
         val engine = channel
-        val arguments = arguments(call)
         fun respond(reply: () -> Unit) {
             mainHandler.post { if (attached && engine === channel) reply() }
         }
@@ -126,6 +125,12 @@ class MixsocialCorePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             }
         }
 
+        val cache = images.cache
+        when (call.method) {
+            "media.cacheStats" -> return enqueue(executor) { cache.stats() }
+            "media.clearDiskCache" -> return enqueue(executor) { cache.clear(); null }
+        }
+        val arguments = arguments(call)
         val requestId = arguments["requestId"] as? String ?: error("Missing requestId")
         if (call.method == "media.fetchImage") {
             return images.fetchImage(requestId, arguments) { outcome ->

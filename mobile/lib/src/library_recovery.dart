@@ -4,6 +4,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'local_database.dart';
 import 'models.dart';
+import 'source_diagnostics.dart';
 
 /// Keeps an offline copy of a library list and journals edits made while
 /// SQLite is unavailable. Replaying edits does not replace newer SQLite rows.
@@ -16,6 +17,8 @@ class LibraryRecovery {
   static final Map<String, Future<void>> _tails = <String, Future<void>>{};
 
   String get _key => 'library.$kind.recovery.v1';
+  String get _cleanKey => 'storage.recovery.$kind.clean.v1';
+  Future<void>? _pendingSnapshot;
   String get _legacyKey => 'library.$kind';
   int get _limit =>
       kind == 'history' ? LocalDatabase.historyLimit : LocalDatabase.savedLimit;
@@ -62,6 +65,10 @@ class LibraryRecovery {
   });
 
   Future<void> reconcile(LocalDatabase database) => _serial(() async {
+    if (await _preferences.getBool(_cleanKey) == true &&
+        await _preferences.containsKey(_key)) {
+      return;
+    }
     final state = await _load();
     for (final edit in state.edits) {
       switch (edit.operation) {
@@ -75,21 +82,44 @@ class LibraryRecovery {
           await database.setSaved(edit.item!, false);
       }
     }
-    await _snapshot(database);
+    await _snapshot(database, replayed: state.edits.isNotEmpty);
   });
 
-  Future<void> snapshot(LocalDatabase database) =>
-      _serial(() => _snapshot(database));
+  // Serialize mutations with fallback edits. A burst of commits shares the
+  // next snapshot, and each caller waits for that checkpoint.
+  Future<void> commit(
+    LocalDatabase database,
+    Future<void> Function() write,
+  ) async {
+    await _serial(() async {
+      if (_pendingSnapshot == null) {
+        await _preferences.setBool(_cleanKey, false);
+      }
+      await write();
+    });
+    await (_pendingSnapshot ??= Future<void>.delayed(
+      const Duration(milliseconds: 16),
+      () => _serial(() {
+        _pendingSnapshot = null;
+        return _snapshot(database);
+      }),
+    ));
+  }
 
-  Future<void> _snapshot(LocalDatabase database) async {
+  Future<void> _snapshot(
+    LocalDatabase database, {
+    bool replayed = false,
+  }) async {
     final items = kind == 'history'
         ? await database.historyItems()
         : await database.savedItems();
     try {
       await _write(_LibraryState(items, const <_LibraryEdit>[]));
-    } catch (_) {
-      // The SQLite action has committed. Keep the previous recovery document
-      // available; a later startup can refresh it.
+      await _preferences.setBool(_cleanKey, true);
+    } catch (error) {
+      // Never expose a journal that could replay over newer SQLite edits.
+      if (replayed) rethrow;
+      sourceDiagnostics.record(SourceId.all, '缓存写入', error);
     }
   }
 
@@ -144,11 +174,12 @@ class LibraryRecovery {
     }
   }
 
-  Future<void> _write(_LibraryState state) {
+  Future<void> _write(_LibraryState state) async {
     if (state.edits.length > 2000) {
       throw StateError('待同步的本地内容操作过多，请恢复 SQLite 后重试');
     }
-    return _preferences.setString(
+    if (state.edits.isNotEmpty) await _preferences.setBool(_cleanKey, false);
+    await _preferences.setString(
       _key,
       jsonEncode(<String, Object?>{
         'version': 1,

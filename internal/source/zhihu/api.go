@@ -98,6 +98,16 @@ func newAPIClient(httpClient *http.Client, endpoints Endpoints, cookies map[stri
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 45 * time.Second}
 	}
+	if httpClient.Transport == nil {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.MaxIdleConnsPerHost = 8
+		transport.MaxConnsPerHost = 8
+		transport.MaxIdleConns = 32
+		transport.ForceAttemptHTTP2 = true
+		owned := *httpClient
+		owned.Transport = transport
+		httpClient = &owned
+	}
 	client := &apiClient{httpClient: httpClient, endpoints: normalizeEndpoints(endpoints)}
 	client.setCookies(cookies)
 	return client
@@ -233,6 +243,9 @@ func (c *apiClient) doWithRetry(request *http.Request) (*http.Response, error) {
 			response = nil
 		}
 		delay := retryDelay(attempt, response)
+		if deadline, ok := request.Context().Deadline(); ok && time.Until(deadline) <= delay {
+			return response, err
+		}
 		if response != nil {
 			_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 			_ = response.Body.Close()

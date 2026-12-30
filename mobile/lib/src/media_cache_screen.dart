@@ -12,8 +12,11 @@ class MediaCacheScreen extends StatefulWidget {
 
 class _MediaCacheScreenState extends State<MediaCacheScreen> {
   int? _temporaryBytes;
+  ({int bytes, int fileCount})? _disk;
+  bool _diskAvailable = true;
   String? _error;
   bool _busy = false;
+  bool _temporaryAvailable = true;
 
   @override
   void initState() {
@@ -21,19 +24,37 @@ class _MediaCacheScreenState extends State<MediaCacheScreen> {
     _load();
   }
 
-  Future<void> _load() async {
+  void _load() {
+    setState(() => _error = null);
+    _loadDisk();
+    _loadTemporary();
+  }
+
+  Future<void> _loadTemporary({bool clear = false}) async {
     try {
+      if (clear) await MediaTools.clearTemporaryCache();
       final bytes = await MediaTools.temporaryCacheBytes();
-      if (mounted) {
-        setState(() {
-          _temporaryBytes = bytes;
-          _error = null;
-        });
-      }
+      if (mounted) setState(() => _temporaryBytes = bytes);
     } on MissingPluginException {
-      if (mounted) setState(() => _temporaryBytes = 0);
-    } catch (_) {
-      if (mounted) setState(() => _error = '未能读取临时文件大小，请重试');
+      if (mounted) setState(() => _temporaryAvailable = false);
+    } on PlatformException {
+      if (mounted) {
+        setState(() => _error = clear ? '临时文件清理或刷新失败，请重试' : '未能读取临时文件大小，请重试');
+      }
+    }
+  }
+
+  Future<void> _loadDisk({bool clear = false}) async {
+    try {
+      if (clear) await MediaCacheInfo.clearDiskCache();
+      final disk = await MediaCacheInfo.diskStats();
+      if (mounted) setState(() => _disk = disk);
+    } on MissingPluginException {
+      if (mounted) setState(() => _diskAvailable = false);
+    } on PlatformException {
+      if (mounted) {
+        setState(() => _error = clear ? '磁盘缓存清理或刷新失败，请重试' : '未能读取磁盘缓存大小，请重试');
+      }
     }
   }
 
@@ -43,7 +64,8 @@ class _MediaCacheScreenState extends State<MediaCacheScreen> {
       builder: (context) => AlertDialog(
         title: const Text('清理图片缓存？'),
         content: const Text(
-          '只清理内存图片和保存／分享操作生成的临时文件。不删除已保存图片、收藏、阅读记录或登录状态。尚未完成的外部分享可能需要重新发起。',
+          '清理内存和磁盘图片缓存及保存／分享操作生成的临时文件。'
+          '不删除已保存图片、收藏、阅读记录或登录状态。尚未完成的外部分享可能需要重新发起。',
         ),
         actions: [
           TextButton(
@@ -58,28 +80,26 @@ class _MediaCacheScreenState extends State<MediaCacheScreen> {
       ),
     );
     if (confirmed != true || !mounted) return;
-    setState(() => _busy = true);
-    try {
-      MediaCacheInfo.clearMemory();
-      try {
-        await MediaTools.clearTemporaryCache();
-      } on MissingPluginException {
-        /* no native cache */
-      }
-      await _load();
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('图片缓存已清理')));
-      }
-    } catch (_) {
-      if (mounted) setState(() => _error = '内存缓存已清理，临时文件未清理完成，请结束保存／分享后重试');
-    } finally {
-      if (mounted) setState(() => _busy = false);
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    MediaCacheInfo.clearMemory();
+    await Future.wait([
+      if (_diskAvailable) _loadDisk(clear: true),
+      if (_temporaryAvailable) _loadTemporary(clear: true),
+    ]);
+    if (!mounted) return;
+    setState(() => _busy = false);
+    if (_error == null) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('图片缓存已清理')));
     }
   }
 
-  String _size(int bytes) => '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  String _size(int bytes) =>
+      '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MiB';
 
   @override
   Widget build(BuildContext context) => Scaffold(
@@ -98,22 +118,41 @@ class _MediaCacheScreenState extends State<MediaCacheScreen> {
       children: [
         ListTile(
           title: const Text('图片字节内存'),
-          subtitle: Text('${MediaCacheInfo.nativeEntries} 项'),
+          subtitle: _busy
+              ? const Text('图片缓存已清理')
+              : Text('${MediaCacheInfo.nativeEntries} 项'),
           trailing: Text(_size(MediaCacheInfo.nativeBytes)),
         ),
         ListTile(
           title: const Text('Flutter 解码图片内存'),
           trailing: Text(_size(MediaCacheInfo.flutterBytes)),
         ),
-        ListTile(
-          title: const Text('图片／文件分享临时文件'),
-          trailing: Text(
-            _temporaryBytes == null ? '读取中' : _size(_temporaryBytes!),
+        if (_diskAvailable)
+          ListTile(
+            title: const Text('磁盘图片缓存'),
+            subtitle: Text(
+              _disk == null
+                  ? '上限 256 MiB'
+                  : '${_disk!.fileCount} 项 · 上限 256 MiB',
+            ),
+            trailing: Text(
+              _busy
+                  ? '清理中'
+                  : _disk == null
+                  ? '读取中'
+                  : _size(_disk!.bytes),
+            ),
           ),
-        ),
+        if (_temporaryAvailable)
+          ListTile(
+            title: const Text('图片／文件分享临时文件'),
+            trailing: Text(
+              _temporaryBytes == null ? '读取中' : _size(_temporaryBytes!),
+            ),
+          ),
         const Padding(
           padding: EdgeInsets.all(16),
-          child: Text('以上是应用图片内存和本应用分享临时目录，不包括 WebView 或平台登录缓存。重新浏览会再次加载图片。'),
+          child: Text('以上是应用图片缓存和本应用分享临时目录，不包括 WebView 或平台登录缓存。重新浏览会再次加载图片。'),
         ),
         if (_error != null)
           Padding(

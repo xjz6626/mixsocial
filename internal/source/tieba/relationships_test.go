@@ -142,7 +142,7 @@ func verifyRelationshipSignature(t *testing.T, r *http.Request) {
 
 func TestForumFollowProtocolAndConfirmation(t *testing.T) {
 	for _, reject := range []bool{false, true} {
-		state, writes := false, 0
+		state, writes, directoryReads := false, 0, 0
 		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			body := `{"error_code":0}`
 			switch r.URL.Path {
@@ -152,6 +152,7 @@ func TestForumFollowProtocolAndConfirmation(t *testing.T) {
 				}
 				body = `{"no":0,"data":{"fid":"123","fname":"golang"}}`
 			case "/c/f/forum/forumGuide":
+				directoryReads++
 				body = `{"error_code":0,"like_forum":[],"like_forum_has_more":false}`
 				if state {
 					body = `{"error_code":0,"like_forum":[{"forum_name":"golang"}],"like_forum_has_more":false}`
@@ -183,6 +184,11 @@ func TestForumFollowProtocolAndConfirmation(t *testing.T) {
 		}
 		if err != nil {
 			t.Fatal(err)
+		}
+		// Confirmation must refresh the cached pre-write directory. Feed reads
+		// can then reuse that confirmed result without another directory request.
+		if forums, err := p.FollowingForums(t.Context()); err != nil || len(forums) != 1 || forums[0] != "golang" || directoryReads != 2 {
+			t.Fatalf("confirmed directory=%v, reads=%d, err=%v", forums, directoryReads, err)
 		}
 		if err := p.FollowForum(context.Background(), "golang", true); err != nil || writes != 1 {
 			t.Fatalf("idempotency err=%v writes=%d", err, writes)

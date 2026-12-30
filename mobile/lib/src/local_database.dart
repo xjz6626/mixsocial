@@ -34,7 +34,7 @@ class LibraryMetadata {
 class LocalDatabase {
   LocalDatabase._(this._database, this._clock);
 
-  static const int schemaVersion = 3;
+  static const int schemaVersion = 4;
   static const Duration feedLifetime = Duration(days: 7);
   static const int historyLimit = 100;
   static const int savedLimit = 300;
@@ -45,6 +45,7 @@ class LocalDatabase {
   final DateTime Function() _clock;
   int _lastTimestamp = 0;
   int _feedChanges = 0;
+  int _historyEvictions = 0;
 
   static Future<LocalDatabase> open({
     DatabaseFactory? factory,
@@ -102,17 +103,21 @@ CREATE TABLE feed_entries (
             'CREATE INDEX feed_expiry ON feed_entries(expires_at)',
           );
           await _createReadingSchema(database);
+          await _createReverseIndexes(database);
         },
         onUpgrade: (Database database, int oldVersion, int newVersion) async {
           if (oldVersion < 2) await _createReadingSchema(database);
           if (oldVersion < 3) await _migrateContentIdentity(database);
+          if (oldVersion < 4) await _createReverseIndexes(database);
         },
       ),
     );
-    final result = LocalDatabase._(database, clock ?? DateTime.now);
-    await result._ensureSearchIndex();
-    await result.cleanup();
-    return result;
+    return LocalDatabase._(database, clock ?? DateTime.now);
+  }
+
+  Future<void> runMaintenance() async {
+    await cleanup();
+    await _ensureSearchIndex();
   }
 
   Future<bool> get hasLibraryData async {
@@ -126,6 +131,20 @@ SELECT EXISTS(SELECT 1 FROM library_entries)
   }
 
   Future<List<FeedItem>> historyItems() => _libraryItems('history');
+
+  Future<List<String>> historyItemKeys() =>
+      _libraryKeys('history', historyLimit);
+
+  Future<List<String>> savedItemKeys() => _libraryKeys('saved', savedLimit);
+
+  Future<List<String>> _libraryKeys(String kind, int limit) async {
+    final rows = await _database.rawQuery(
+      'SELECT item_key FROM library_entries WHERE kind = ? '
+      'ORDER BY touched_at DESC LIMIT ?',
+      [kind, limit],
+    );
+    return rows.map((row) => row['item_key'] as String).toList();
+  }
 
   Future<void> importLegacyLibrary({
     required List<FeedItem> history,
@@ -574,8 +593,8 @@ LIMIT 200
         );
       }
       if (batch.length > 0) await batch.commit(noResult: true);
-      // Startup and explicit cleanup also collect orphans. Bound growth during
-      // long sessions without scanning the entire library for every page.
+      // Bound orphan growth between maintenance runs without scanning the
+      // entire library for every page.
       if (removed.isNotEmpty && ++_feedChanges >= 32) {
         await _deleteOrphanItems(transaction);
         _feedChanges = 0;
@@ -627,24 +646,15 @@ LIMIT ?
       await _database.rawQuery('SELECT COUNT(*) FROM content_search'),
     );
     if (contentCount == searchCount) return;
-    final rows = await _database.query(
-      'content_items',
-      columns: <String>['payload'],
-    );
+    // Read and rebuild in one transaction so a concurrent feed write is kept.
     await _database.transaction((Transaction transaction) async {
+      final rows = await transaction.query(
+        'content_items',
+        columns: ['payload'],
+      );
       await transaction.delete('content_search');
-      for (final row in rows) {
-        try {
-          final decoded = jsonDecode(row['payload']! as String);
-          if (decoded is Map) {
-            await _updateSearchIndex(
-              transaction,
-              FeedItem.fromJson(decoded.cast<String, Object?>()),
-            );
-          }
-        } catch (_) {
-          // Malformed legacy content stays isolated from valid search rows.
-        }
+      for (final item in _decodeItems(rows)) {
+        await _updateSearchIndex(transaction, item);
       }
     });
   }
@@ -788,7 +798,7 @@ LIMIT ?
     String kind,
     int limit,
   ) async {
-    await executor.rawDelete(
+    final evicted = await executor.rawDelete(
       '''
 DELETE FROM library_entries
 WHERE kind = ? AND item_key NOT IN (
@@ -800,7 +810,10 @@ WHERE kind = ? AND item_key NOT IN (
 ''',
       <Object?>[kind, kind, limit],
     );
-    await _deleteOrphanItems(executor);
+    if (evicted > 0 && ++_historyEvictions >= 32) {
+      await _deleteOrphanItems(executor);
+      _historyEvictions = 0;
+    }
   }
 
   Future<void> _checkCapacity(
@@ -859,6 +872,15 @@ WHERE NOT EXISTS (
 
   String _feedKey(SourceId source, FeedChannel channel) =>
       '${source.id}:${channel.id}';
+}
+
+Future<void> _createReverseIndexes(Database database) async {
+  await database.execute(
+    'CREATE INDEX IF NOT EXISTS feed_entries_item ON feed_entries(item_key)',
+  );
+  await database.execute(
+    'CREATE INDEX IF NOT EXISTS collection_items_item ON collection_items(item_key)',
+  );
 }
 
 Future<void> _createReadingSchema(Database database) async {

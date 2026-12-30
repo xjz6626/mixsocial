@@ -106,7 +106,7 @@ class MixsocialController extends ChangeNotifier {
   final ValueNotifier<SearchNavigationRequest?> searchNavigationNotifier =
       ValueNotifier<SearchNavigationRequest?>(null);
   final _pendingContentActions = <(int, SourceCapability, String, String?)>{};
-  final _reads = <CoreRequest, SourceId>{};
+  final _reads = <Future<Object?>, ({CoreRequest request, SourceId source})>{};
 
   int _searchNavigationVersion = 0;
   bool _disposed = false;
@@ -121,23 +121,25 @@ class MixsocialController extends ChangeNotifier {
     _relationships.removeListener(_notify);
     _relationships.dispose();
     _feed.cancel();
-    for (final request in _reads.keys.toList()) {
-      request.cancel();
+    for (final read in _reads.values.toList()) {
+      read.request.cancel();
     }
     themePreferenceNotifier.dispose();
     searchNavigationNotifier.dispose();
     super.dispose();
   }
 
-  Future<T> _read<T>(SourceId source, Future<T> Function() operation) async {
+  Future<T> _read<T>(SourceId source, Future<T> Function() operation) {
     final request = CoreRequest(readWaitLimit);
-    _reads[request] = source;
-    try {
-      return await request.run(operation);
-    } finally {
-      _reads.remove(request);
-    }
+    late final Future<T> result;
+    result = request.run(operation).whenComplete(() {
+      _reads.remove(result);
+    });
+    _reads[result] = (request: request, source: source);
+    return result;
   }
+
+  void cancelDetail(Future<FeedDetail>? read) => _reads[read]?.request.cancel();
 
   void enterSearch() => _feed.enterSearch();
 
@@ -154,9 +156,9 @@ class MixsocialController extends ChangeNotifier {
 
   Future<void> accountChanged(SourceId id) async {
     final writes = _feed.removeBySource(id);
-    for (final entry in _reads.entries.toList()) {
-      if (entry.value == id) {
-        entry.key.cancel(StateError('账号已切换，请重新读取'));
+    for (final read in _reads.values.toList()) {
+      if (read.source == id) {
+        read.request.cancel(StateError('账号已切换，请重新读取'));
       }
     }
     if (!_disposed) _relationships.invalidateSource(id);
@@ -552,7 +554,7 @@ class MixsocialController extends ChangeNotifier {
   Future<void> recordHistory(FeedItem item) => _preferences.recordHistory(item);
 
   Future<List<FeedItem>> historyItems() async =>
-      prepareItems(await settings.historyItems());
+      prepareItems(await _preferences.historyItems());
 
   Future<List<FeedItem>> savedItems() async =>
       prepareItems(await settings.savedItems());

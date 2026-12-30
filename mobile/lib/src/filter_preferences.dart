@@ -13,6 +13,8 @@ class FilterPreferences {
   Map<SourceId, int> sourceWeights = {};
   bool unreadFirst = false;
   Set<String> _readKeys = {};
+  Future<void> _historyWrites = Future<void>.value();
+  int _historyVersion = 0;
   ContentFilters _filters = const ContentFilters();
   List<Author> _blockedAuthors = <Author>[];
   Set<String> _savedKeys = <String>{};
@@ -28,6 +30,7 @@ class FilterPreferences {
   bool get hideMedia => _filters.hideMedia;
 
   Future<void> reload() async {
+    final historyVersion = _historyVersion;
     final (
       authors,
       forums,
@@ -44,10 +47,10 @@ class FilterPreferences {
       _settings.blockedKeywords(),
       _settings.hideVideos(),
       _settings.hideMedia(),
-      _settings.savedItems(),
+      _settings.savedItemKeys(),
       _settings.sourceWeights(),
       _settings.unreadFirst(),
-      _settings.historyItems(),
+      _historyWrites.then((_) => _settings.historyItemKeys()),
     ).wait;
     _blockedAuthors = authors;
     _filters = ContentFilters(
@@ -57,10 +60,10 @@ class FilterPreferences {
       hideVideos: videos,
       hideMedia: media,
     );
-    _savedKeys = saved.map((item) => item.key).toSet();
+    _savedKeys = saved.toSet();
     sourceWeights = weights;
     unreadFirst = unread;
-    _readKeys = history.reversed.map((item) => item.key).toSet();
+    if (historyVersion == _historyVersion) _readKeys = history.reversed.toSet();
   }
 
   Future<void> setSourceWeight(SourceId id, int value) async {
@@ -71,9 +74,10 @@ class FilterPreferences {
   Future<void> setUnreadFirst(bool value) async {
     await _settings.setUnreadFirst(value);
     unreadFirst = value;
-    _readKeys = (await _settings.historyItems()).reversed
-        .map((item) => item.key)
-        .toSet();
+    final version = _historyVersion;
+    await _historyWrites;
+    final history = await _settings.historyItemKeys();
+    if (version == _historyVersion) _readKeys = history.reversed.toSet();
   }
 
   bool isForumBlocked(String forum) =>
@@ -124,18 +128,42 @@ class FilterPreferences {
 
   bool isSaved(FeedItem item) => _savedKeys.contains(item.key);
 
-  Future<void> recordHistory(FeedItem item) async {
-    await _settings.addHistory(item);
+  Future<void> recordHistory(FeedItem item) {
+    _historyVersion++;
     _readKeys.remove(item.key);
     _readKeys.add(item.key);
     while (_readKeys.length > LocalDatabase.historyLimit) {
       _readKeys.remove(_readKeys.first);
     }
+    // SQLite writes are serialized by LibraryRecovery so adjacent writes can
+    // share one snapshot. Queue preference-only writes here as well.
+    final write = _settings.databaseEnabled
+        ? _settings.addHistory(item)
+        : _historyWrites.then((_) => _settings.addHistory(item));
+    return _historyWrites = write.catchError((Object error) {
+      sourceDiagnostics.record(item.ref.source, '缓存写入', error);
+    });
+  }
+
+  Future<List<FeedItem>> historyItems() async {
+    await _historyWrites;
+    return _settings.historyItems();
   }
 
   Future<void> clearHistory() async {
-    await _settings.clearHistory();
-    _readKeys.clear();
+    _historyVersion++;
+    final previous = _readKeys;
+    _readKeys = {};
+    final write = _settings.databaseEnabled
+        ? _settings.clearHistory()
+        : _historyWrites.then((_) => _settings.clearHistory());
+    _historyWrites = write.then<void>(
+      (_) {},
+      onError: (Object error) {
+        _readKeys = {...previous, ..._readKeys};
+      },
+    );
+    await write;
   }
 
   Future<String?> setLocalSaved(

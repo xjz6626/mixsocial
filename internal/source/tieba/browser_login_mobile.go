@@ -24,4 +24,7 @@ func (p *Provider) browserLoginStatus(context.Context) (source.LoginStatus, bool
 	return source.LoginStatus{}, false, nil
 }
 
-func (p *Provider) Close() error { return nil }
+func (p *Provider) Close() error {
+	p.client.CloseIdleConnections()
+	return nil
+}

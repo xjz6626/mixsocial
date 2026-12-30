@@ -15,6 +15,7 @@ import 'package:mixsocial_mobile/src/detail_offline.dart';
 import 'package:mixsocial_mobile/src/local_settings.dart';
 import 'package:mixsocial_mobile/src/models.dart';
 import 'package:mixsocial_mobile/src/offline_store.dart';
+import 'package:mixsocial_mobile/src/reading_preferences.dart';
 import 'package:mixsocial_mobile/src/tieba_source.dart';
 import 'package:mixsocial_mobile/src/xhs_web_source.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -282,6 +283,7 @@ void main() {
           token: 'answer',
         ),
         title: '知乎问题',
+        location: '江苏',
         summary: '更新后的高赞回答',
         author: Author(
           ref: ProfileRef(source: SourceId.zhihu, id: 'u2'),
@@ -316,11 +318,87 @@ void main() {
         const FeedDetail(item: question, body: '', answers: <FeedItem>[answer]),
       );
       await tester.pumpAndSettle();
+      expect(find.text('IP 属地：江苏'), findsOneWidget);
       expect(find.text('答主甲'), findsOneWidget);
       expect(find.text('更新后的高赞回答'), findsOneWidget);
       await tester.tap(find.text('答主甲'));
       expect(opened?.ref.id, 'a1');
     });
+  });
+
+  testWidgets('IP labels wrap on narrow screens and stay with their speaker', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(260, 1000));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final author = _opAuthor.copyWith(location: 'IP属地：湖南');
+    final item = _tiebaItem.copyWith(author: author);
+    final root = FeedComment(
+      ref: const ContentRef(source: SourceId.tieba, id: 'root'),
+      author: author.copyWith(name: '非常长的楼主显示名称'),
+      body: '主回复',
+      location: 'IP 属地：内蒙古自治区',
+      publishedAt: DateTime(2025, 10, 12),
+      floor: 12345,
+      replies: [
+        FeedComment(
+          ref: const ContentRef(source: SourceId.tieba, id: 'first'),
+          author: _readerAuthor.copyWith(location: '广西'),
+          body: '楼中楼一',
+        ),
+        const FeedComment(
+          ref: ContentRef(source: SourceId.tieba, id: 'second'),
+          author: _readerAuthor,
+          body: '楼中楼二',
+        ),
+      ],
+    );
+    Future<void> render(FeedItem value) => tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: CustomScrollView(
+            slivers: [
+              SliverToBoxAdapter(
+                child: DetailHeader(
+                  item: value,
+                  body: '正文',
+                  onImage: (_) {},
+                  following: false,
+                  canFollow: true,
+                  working: false,
+                  onFollow: () {},
+                  onForumTap: () {},
+                  onAuthorTap: () {},
+                  onTopicTap: (_) {},
+                  readingPreferences: const ReadingPreferences(),
+                  canOpenProfile: false,
+                ),
+              ),
+              DetailComments(
+                controller: controller,
+                item: value,
+                comments: [root],
+                likes: CommentLikes(),
+                drafts: CommentDraftStore(),
+                onChoosePage: () {},
+                onLoadMore: () {},
+                onReply: (_) {},
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await render(item);
+    expect(find.text('作者 IP 属地：湖南'), findsOneWidget);
+    expect(find.text('IP 属地：内蒙古自治区'), findsOneWidget);
+    expect(find.text('作者 IP 属地：广西'), findsOneWidget);
+    expect(find.textContaining('IP 属地：'), findsNWidgets(3));
+    expect(tester.takeException(), isNull);
+    await render(item.copyWith(location: '浙江'));
+    expect(find.text('IP 属地：浙江'), findsOneWidget);
+    expect(find.text('作者 IP 属地：湖南'), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 
   group('DetailComments & thread page dialog', () {

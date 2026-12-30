@@ -57,6 +57,51 @@ void main() {
     },
   );
 
+  test('Vue replacements retain each SSR location by comment ID', () async {
+    final state = _noteState({
+      'id': 'root-1',
+      'ip_location': {'_value': '北京'},
+      'sub_comments': [
+        {
+          'id': 'r1',
+          'ipLocation': {'value': '上海'},
+        },
+      ],
+    });
+    const setup =
+        _commentDom +
+        r'''
+      window.__INITIAL_STATE__.note.noteDetailMap._value['note-1'].note.value.ipLocation = {_rawValue: '江苏'};
+      item.__vueParentComponent = {props: {comment: {
+        id: 'root-1', content: 'live', subComments: [
+          {id: 'r1', content: 'first', subComments: [{id: 'nested', ip_location: '福建'}]},
+          {id: 'r2', content: 'second', ip_location: {value: '广东'}},
+          {id: 'r3', content: 'third'}
+        ]
+      }}};
+      document.querySelectorAll = (selector) => selector === '.parent-comment' ? [root] : [];
+    ''';
+    final detail = await _parse(
+      xhsDetailScript('note-1', ''),
+      state: state,
+      setup: setup,
+    );
+    expect(detail['location'], '江苏');
+    final root = (detail['comments'] as List).single;
+    expect(root['body'], 'live');
+    expect(root['location'], '北京');
+    final replies = root['replies'] as List;
+    expect(replies.first['replies'][0]['location'], '福建');
+    final floor = await _parse(
+      xhsFloorRepliesScript('note-1', 'root-1'),
+      state: state,
+      setup: setup,
+    );
+    for (final entries in [replies, floor['comments'] as List]) {
+      expect(entries.map((reply) => reply['location']), ['上海', '广东', '']);
+    }
+  });
+
   test('floor reply parser preserves nested comment pictures', () {
     final script = xhsFloorRepliesScript('note-1', 'comment-1');
 

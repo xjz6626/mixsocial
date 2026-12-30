@@ -108,7 +108,7 @@ class XhsWebSource
     final source = XhsWebSource._();
     await Future.wait([
       source._detailSession.configure(),
-      source._listSession.configure(),
+      source._listSession.configure(blockNetworkImages: true),
     ]);
     source._unverified =
         await source._preferences.getBool(_unverifiedKey) ?? false;
@@ -360,13 +360,16 @@ class XhsWebSource
         if (cursor.isEmpty || _activeListKey != listKey) {
           await _navigateList(Uri.parse(_exploreUrl));
           if (channel == FeedChannel.following) {
+            final before = await _listSession.scriptString(xhsFeedIdsScript);
             final activated = await _listSession.scriptBool(
               xhsActivateChannelScript('关注'),
             );
             if (!activated) throw StateError('当前小红书网页没有可用的关注频道入口');
-            _listSettling = Future<void>.delayed(
-              const Duration(milliseconds: 900),
-            );
+            for (final delay in XhsWebSession.pollDelays(900)) {
+              await _delay(delay);
+              final ids = await _listSession.scriptString(xhsFeedIdsScript);
+              if (ids.isNotEmpty && ids != before) break;
+            }
           }
           _activeListKey = listKey;
         }
@@ -431,69 +434,54 @@ class XhsWebSource
     if (reverse || onlyOriginalPoster) {
       throw StateError('小红书评论页不支持倒序或只看作者');
     }
+    final initialComments = cursor == 'initial-comments';
     if (cursor.isEmpty || _activeDetailId != ref.id) {
       await _navigateDetail(_contentUri(ref));
       _activeDetailId = ref.id;
-    } else {
+    } else if (!initialComments) {
       await _loadMoreComments();
     }
-    var detail = FeedDetail.decode(
-      await _detailSession.waitForJson(
-        xhsDetailScript(ref.id, ref.token),
-        attempts: 40,
-      ),
+    final script = xhsDetailScript(ref.id, ref.token);
+    Future<FeedDetail> read(int attempts) async => FeedDetail.decode(
+      await _detailSession.waitForJson(script, attempts: attempts),
     );
+
+    var detail = await read(40);
     if (cursor.isEmpty &&
         detail.comments.isEmpty &&
         detail.item.stats.comments > 0) {
-      await _loadMoreComments();
-      for (
-        var attempt = 0;
-        detail.comments.isEmpty && attempt < 16;
-        attempt++
-      ) {
-        await _delay(const Duration(milliseconds: 250));
-        detail = FeedDetail.decode(
-          await _detailSession.waitForJson(
-            xhsDetailScript(ref.id, ref.token),
-            attempts: 4,
-          ),
-        );
-      }
-    }
-    for (
-      var attempt = 0;
-      cursor.isNotEmpty &&
-          detail.hasMore &&
-          detail.comments.length <= _detailCommentCount &&
-          attempt < 16;
-      attempt++
-    ) {
-      if (attempt == 7) {
-        await _loadMoreComments();
-      } else {
-        await _delay(const Duration(milliseconds: 250));
-      }
-      detail = FeedDetail.decode(
-        await _detailSession.waitForJson(
-          xhsDetailScript(ref.id, ref.token),
-          attempts: 4,
-        ),
+      return FeedDetail(
+        item: detail.item,
+        body: detail.body,
+        commentsPending: true,
+        hasMore: true,
+        nextCursor: 'initial-comments',
       );
     }
-    if (cursor.isNotEmpty &&
-        detail.hasMore &&
-        detail.comments.length <= _detailCommentCount) {
-      throw StateError('小红书评论暂未加载出下一页，请重试');
+
+    // Initial snapshots can report hasMore=false before the first comments
+    // arrive. Subsequent pages must grow the cumulative list or reach its end.
+    bool waiting() => initialComments
+        ? detail.comments.isEmpty && detail.item.stats.comments > 0
+        : cursor.isNotEmpty &&
+              detail.hasMore &&
+              detail.comments.length <= _detailCommentCount;
+    if (waiting()) {
+      if (initialComments) await _loadMoreComments();
+      var elapsed = 0;
+      for (final delay in XhsWebSession.pollDelays(4900)) {
+        await _delay(delay);
+        detail = await read(4);
+        if (!waiting()) break;
+        if (elapsed < 2000 && elapsed + delay.inMilliseconds >= 2000) {
+          await _loadMoreComments();
+        }
+        elapsed += delay.inMilliseconds;
+      }
+      if (waiting()) throw StateError('小红书评论暂未加载，请重试');
     }
     _detailCommentCount = detail.comments.length;
-    return FeedDetail(
-      item: detail.item,
-      body: detail.body,
-      comments: detail.comments,
-      nextCursor: detail.nextCursor,
-      hasMore: detail.hasMore,
-    );
+    return detail;
   });
 
   @override
@@ -522,7 +510,11 @@ class XhsWebSource
     // by paging through root comments instead of polling a missing SSR entry.
     for (var attempt = 0; raw.isEmpty && attempt < 16; attempt++) {
       await _loadMoreComments();
-      raw = await _detailSession.scriptString(script);
+      for (final delay in XhsWebSession.pollDelays(900)) {
+        await _delay(delay);
+        raw = await _detailSession.scriptString(script);
+        if (raw.isNotEmpty) break;
+      }
       if (raw.isEmpty && attempt >= 2) {
         final detail = FeedDetail.decode(
           await _detailSession.waitForJson(
@@ -560,8 +552,8 @@ class XhsWebSource
         if (cursor.isEmpty && page.comments.isNotEmpty) return page;
         throw StateError('小红书尚未显示展开回复按钮，请重试');
       }
-      for (var attempt = 0; attempt < 20; attempt++) {
-        await _delay(const Duration(milliseconds: 250));
+      for (final delay in XhsWebSession.pollDelays(5000)) {
+        await _delay(delay);
         raw = await _detailSession.scriptString(script);
         if (raw.isEmpty) continue;
         page = FeedCommentPage.decode(raw, source: SourceId.xhs);
@@ -682,9 +674,13 @@ class XhsWebSource
             );
             await _delay(const Duration(milliseconds: 350));
           }
-          found = await _detailSession.scriptBool(
-            xhsSelectReplyTargetScript(comment.id),
-          );
+          for (final delay in XhsWebSession.pollDelays(900)) {
+            await _delay(delay);
+            found = await _detailSession.scriptBool(
+              xhsSelectReplyTargetScript(comment.id),
+            );
+            if (found) break;
+          }
         }
         if (!found) {
           throw StateError('当前评论区中没有找到回复目标');
@@ -699,23 +695,24 @@ class XhsWebSource
         _requireXhs(comment);
         if (comment.id.isEmpty) throw ArgumentError('点赞评论目标不能为空');
         await _navigateDetail(_contentUri(ref));
-        var current = '';
-        // Only read/expand while locating. A missing state must not become an
-        // assumed false, and a retry here must never resubmit a write.
-        for (var attempt = 0; attempt < 12; attempt++) {
-          current = await _detailSession.scriptString(
-            xhsCommentLikeStateScript(ref.id, comment.id),
-          );
-          if (current == 'true' || current == 'false') break;
+        // Never retry a write while locating the comment.
+        final script = xhsCommentLikeStateScript(ref.id, comment.id);
+        var current = await _detailSession.scriptString(script);
+        bool known() => current == 'true' || current == 'false';
+        for (var attempt = 0; !known() && attempt < 12; attempt++) {
           await _loadMoreComments();
           if (comment.parentId.isNotEmpty && comment.parentId != ref.id) {
             await controller.runJavaScript(
               xhsLoadMoreFloorRepliesScript(comment.parentId),
             );
           }
-          await _delay(const Duration(milliseconds: 350));
+          for (final delay in XhsWebSession.pollDelays(1250)) {
+            await _delay(delay);
+            current = await _detailSession.scriptString(script);
+            if (known()) break;
+          }
         }
-        if (current != 'true' && current != 'false') {
+        if (!known()) {
           throw StateError('未找到这条评论的可用点赞状态，请刷新评论或在网页检查登录');
         }
         if (current == value.toString()) return;
@@ -927,12 +924,8 @@ class XhsWebSource
   Future<void> _delay(Duration duration) =>
       WebOperationQueue.wait(() => Future<void>.delayed(duration));
 
-  Future<void> _loadMoreComments() async {
-    await WebOperationQueue.wait(
-      () => controller.runJavaScript(xhsLoadMoreCommentsScript),
-    );
-    await _delay(const Duration(milliseconds: 900));
-  }
+  Future<void> _loadMoreComments() =>
+      _detailSession.runJavaScript(xhsLoadMoreCommentsScript);
 
   Future<void> _waitForList() async {
     final settling = _listSettling;

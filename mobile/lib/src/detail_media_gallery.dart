@@ -20,8 +20,15 @@ void openDetailImage(
 ) {
   Navigator.push<void>(
     context,
-    MaterialPageRoute<void>(
-      builder: (_) =>
+    PageRouteBuilder<void>(
+      opaque: false,
+      transitionDuration: const Duration(milliseconds: 250),
+      reverseTransitionDuration: const Duration(milliseconds: 210),
+      transitionsBuilder: (_, animation, _, child) => FadeTransition(
+        opacity: animation.drive(CurveTween(curve: Curves.easeOutCubic)),
+        child: child,
+      ),
+      pageBuilder: (_, _, _) =>
           MediaPreviewScreen(source: source, media: media, mediaItems: items),
     ),
   );
@@ -84,6 +91,8 @@ class _DetailMediaGalleryState extends State<DetailMediaGallery> {
         children: <Widget>[
           PageView.builder(
             controller: _pageController,
+            // Keep one viewport on either side mounted in the shared image cache.
+            allowImplicitScrolling: true,
             itemCount: media.length,
             onPageChanged: (int value) => setState(() => _page = value),
             itemBuilder: (BuildContext context, int index) {
@@ -99,14 +108,20 @@ class _DetailMediaGalleryState extends State<DetailMediaGallery> {
                     fit: StackFit.expand,
                     children: <Widget>[
                       if (imageUrl.isNotEmpty)
-                        ProgressiveSourceNetworkImage(
-                          media: item,
-                          source: widget.item.ref.source,
-                          quality: MediaImageQuality.detail,
-                          fit: BoxFit.contain,
-                          maxDimension: 2560,
-                          errorBuilder: (context, error, stackTrace) =>
-                              const _MediaUnavailable(),
+                        HeroMode(
+                          enabled: index == _page && item.kind != 'video',
+                          child: Hero(
+                            tag: mediaHeroTag(widget.item.ref.source, item),
+                            child: ProgressiveSourceNetworkImage(
+                              media: item,
+                              source: widget.item.ref.source,
+                              quality: MediaImageQuality.detail,
+                              fit: BoxFit.contain,
+                              maxDimension: 2560,
+                              errorBuilder: (context, error, stackTrace) =>
+                                  const _MediaUnavailable(),
+                            ),
+                          ),
                         )
                       else
                         const _MediaUnavailable(),

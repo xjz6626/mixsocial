@@ -88,7 +88,7 @@ func (p *Provider) LoginStatus(ctx context.Context) (source.LoginStatus, error) 
 	if err != nil {
 		return source.LoginStatus{}, err
 	}
-	if err := p.setSession(validated); err != nil {
+	if err := p.updateSession(validated, &session); err != nil {
 		return source.LoginStatus{}, err
 	}
 	return loginStatus(validated), nil
@@ -218,16 +218,42 @@ func (p *Provider) postSignedFormFor(ctx context.Context, endpoint string, form 
 	return p.readResponse(req, operation)
 }
 
+// ClearSession drops credentials and the associated forum directory.
+func (p *Provider) ClearSession() error {
+	p.sessionMu.Lock()
+	defer p.sessionMu.Unlock()
+	p.invalidateDirectoryLocked()
+	p.session = sessionData{}
+	p.sessionErr = nil
+	if p.sessionPath != "" {
+		if err := os.Remove(p.sessionPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 func (p *Provider) setSession(session sessionData) error {
+	return p.updateSession(session, nil)
+}
+
+func (p *Provider) updateSession(session sessionData, previous *sessionData) error {
+	p.sessionMu.Lock()
+	defer p.sessionMu.Unlock()
+	// A status refresh cannot restore a session replaced while it was in flight.
+	if previous != nil && p.session.BDUSS != previous.BDUSS {
+		return context.Canceled
+	}
 	if p.sessionPath != "" {
 		if err := saveSession(p.sessionPath, session); err != nil {
 			return err
 		}
 	}
-	p.sessionMu.Lock()
+	if previous == nil || session.UserID != p.session.UserID {
+		p.invalidateDirectoryLocked()
+	}
 	p.session = session
 	p.sessionErr = nil
-	p.sessionMu.Unlock()
 	return nil
 }
 

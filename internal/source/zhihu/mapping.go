@@ -147,6 +147,7 @@ func itemFromTarget(target map[string]any) (domain.Item, bool) {
 			URL: contentURL(kind, id, parentID),
 		},
 		Title: title, Summary: summary, Author: author,
+		Location:    ipInfo(target),
 		PublishedAt: unixTime(firstValue(target["created_time"], target["created"], target["published_time"])),
 		Stats: domain.Stats{
 			Views:     int64Value(firstValue(target["view_count"], target["visit_count"], target["read_count"])),
@@ -233,7 +234,7 @@ func commentPageFromResponse(response map[string]any, kind, contentID, cursor st
 	page := domain.CommentPage{}
 	for _, raw := range sliceValue(response["data"]) {
 		comment := commentFromMap(mapValue(raw), kind, contentID, "")
-		if comment.Ref.ID != "" && comment.Body != "" {
+		if comment.Ref.ID != "" && (comment.Body != "" || len(comment.Media) > 0) {
 			page.Comments = append(page.Comments, comment)
 		}
 	}
@@ -246,6 +247,23 @@ func commentPageFromResponse(response map[string]any, kind, contentID, cursor st
 	return page
 }
 
+func ipInfo(raw map[string]any) string {
+	location, _ := raw["ip_info"].(string)
+	return strings.TrimSpace(location)
+}
+
+func commentLocation(raw map[string]any) string {
+	for _, entry := range sliceValue(raw["comment_tag"]) {
+		tag := mapValue(entry)
+		if tag["type"] == "ip_info" {
+			if location := firstString(tag["text"]); location != "" {
+				return location
+			}
+		}
+	}
+	return ipInfo(raw)
+}
+
 func commentFromMap(raw map[string]any, kind, contentID, parentCommentID string) domain.Comment {
 	authorData := mapValue(raw["author"])
 	if member := mapValue(authorData["member"]); len(member) > 0 {
@@ -256,6 +274,7 @@ func commentFromMap(raw map[string]any, kind, contentID, parentCommentID string)
 		Ref:         domain.Ref{Source: domain.SourceZhihu, ID: commentID, ParentID: contentID, Token: kind},
 		Author:      authorFromMap(authorData),
 		Body:        contentText(raw["content"]),
+		Location:    commentLocation(raw),
 		PublishedAt: unixTime(firstValue(raw["created_time"], raw["created"])),
 		Likes:       int64Value(firstValue(raw["vote_count"], raw["like_count"])),
 		ReplyCount:  int64Value(raw["child_comment_count"]),
@@ -266,7 +285,7 @@ func commentFromMap(raw map[string]any, kind, contentID, parentCommentID string)
 	}
 	for _, rawChild := range sliceValue(raw["child_comments"]) {
 		child := commentFromMap(mapValue(rawChild), kind, contentID, commentID)
-		if child.Ref.ID != "" && child.Body != "" {
+		if child.Ref.ID != "" && (child.Body != "" || len(child.Media) > 0) {
 			comment.Replies = append(comment.Replies, child)
 		}
 	}

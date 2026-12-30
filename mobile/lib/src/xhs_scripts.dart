@@ -202,6 +202,7 @@ String xhsDetailScript(String feedId, String xsecToken) =>
     width: stream.width || 0, height: stream.height || 0,
     durationMilliseconds: stream.duration || (note.video?.capa?.duration || 0) * 1000,
   }];
+  const commentLocation = commentLocations(detail);
   const mapComment = (comment, parentId) => {
     const root = commentRoot(commentId(comment));
     comment = liveComment(root, commentId(comment))
@@ -225,6 +226,7 @@ String xhsDetailScript(String feedId, String xsecToken) =>
         id: userId, name: commentUser.nickname || commentUser.nickName || '未知用户',
         ...avatarFields(commentUser),
       },
+      location: commentLocation(comment),
       body: field(comment, 'content') || '', likes: count(field(comment, 'likeCount', 'like_count')),
       liked: typeof field(comment, 'liked', 'isLiked', 'is_liked') === 'boolean'
         ? field(comment, 'liked', 'isLiked', 'is_liked') : null,
@@ -248,6 +250,7 @@ String xhsDetailScript(String feedId, String xsecToken) =>
       url: 'https://www.xiaohongshu.com/explore/' + encodeURIComponent(note.noteId || ${jsonEncode(feedId)})
         + '?xsec_token=' + encodeURIComponent(token) + '&xsec_source=pc_feed',
     },
+    location: ipLocation(note),
     title: note.title || '', summary: note.desc || '', body: note.desc || '',
     author: {
       ref: {
@@ -259,14 +262,14 @@ String xhsDetailScript(String feedId, String xsecToken) =>
     },
     publishedAt: note.time ? new Date(note.time > 1000000000000 ? note.time : note.time * 1000).toISOString() : null,
     stats: {
-      likes: count(info.likedCount), comments: count(info.commentCount),
+      likes: count(info.likedCount), comments: count(field(info, 'commentCount', 'comment_count')),
       favorites: count(info.collectedCount), shares: count(info.sharedCount),
     },
     media, comments, liked: info.liked === true, favorited: info.collected === true,
     nextCursor: field(state, 'cursor') || String(comments.length),
     hasMore: reachedEnd ? false : field(state, 'hasMore', 'has_more') !== undefined
       ? !!field(state, 'hasMore', 'has_more')
-      : !reachedEnd && count(info.commentCount) > comments.length,
+      : !reachedEnd && count(field(info, 'commentCount', 'comment_count')) > comments.length,
   });
 })()''';
 
@@ -318,6 +321,7 @@ String xhsFloorRepliesScript(String feedId, String commentId) =>
     || liveComment(root?.querySelector('.comment-item'), targetId)
     || findComment(rootComments(detail), targetId);
   if (!parent) return '';
+  const commentLocation = commentLocations(detail);
   const mapComment = (comment) => {
     const user = field(comment, 'userInfo', 'user_info', 'user') || {};
     const userId = field(user, 'userId', 'user_id') || '';
@@ -335,6 +339,7 @@ String xhsFloorRepliesScript(String feedId, String commentId) =>
         },
         id: userId, name: user.nickname || user.nickName || '未知用户', ...avatarFields(user),
       },
+      location: commentLocation(comment),
       body: field(comment, 'content') || '', likes: count(field(comment, 'likeCount', 'like_count')),
       liked: typeof field(comment, 'liked', 'isLiked', 'is_liked') === 'boolean'
         ? field(comment, 'liked', 'isLiked', 'is_liked') : null,
@@ -498,6 +503,12 @@ String xhsSelectSearchFilterScript(String group, String option) =>
   if (!choice) return false;
   choice.click();
   return true;
+})()''';
+
+const xhsFeedIdsScript = r'''(() => {
+  const value = window.__INITIAL_STATE__?.feed?.feeds;
+  const feeds = value?.value ?? value?._value ?? value?._rawValue ?? value;
+  return Array.isArray(feeds) ? feeds.map((entry) => entry?.id).join(',') : '';
 })()''';
 
 String xhsActivateChannelScript(String label) =>

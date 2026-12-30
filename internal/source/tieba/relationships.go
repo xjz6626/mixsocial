@@ -73,6 +73,12 @@ func (p *Provider) FollowForum(ctx context.Context, forum string, value bool) er
 	if forum == "" {
 		return fmt.Errorf("贴吧名称不能为空")
 	}
+	// A cached match could skip a requested change made on another client.
+	p.sessionMu.Lock()
+	if p.directory != nil && !p.directory.expires.IsZero() {
+		p.invalidateDirectoryLocked()
+	}
+	p.sessionMu.Unlock()
 	current, err := p.ForumFollowing(ctx, forum)
 	if err != nil {
 		return err
@@ -88,7 +94,11 @@ func (p *Provider) FollowForum(ctx context.Context, forum string, value bool) er
 	if !value {
 		action = "unfavolike"
 	}
-	if err := p.writeRelationship(ctx, "/c/c/forum/"+action, "fid", fid, session); err != nil {
+	err = p.writeRelationship(ctx, "/c/c/forum/"+action, "fid", fid, session)
+	p.sessionMu.Lock()
+	p.invalidateDirectoryLocked()
+	p.sessionMu.Unlock()
+	if err != nil {
 		return err
 	}
 	actual, err := p.ForumFollowing(ctx, forum)

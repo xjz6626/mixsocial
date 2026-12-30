@@ -7,6 +7,7 @@ import 'package:mixsocial_mobile/src/filter_preferences.dart';
 import 'package:mixsocial_mobile/src/local_settings.dart';
 import 'package:mixsocial_mobile/src/models.dart';
 import 'package:mixsocial_mobile/src/relationship_store.dart';
+import 'package:mixsocial_mobile/src/source_diagnostics.dart';
 import 'package:mixsocial_mobile/src/tieba_source.dart';
 import 'package:mixsocial_mobile/src/xhs_web_source.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -74,6 +75,19 @@ class _StubTieba implements TiebaSource {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _DelayedHistory extends LocalSettings {
+  _DelayedHistory() : super(SharedPreferencesAsync());
+  final gate = Completer<void>();
+  final writes = <String>[];
+
+  @override
+  Future<void> addHistory(FeedItem item) async {
+    writes.add(item.key);
+    if (writes.length == 1) await gate.future;
+    await super.addHistory(item);
+  }
 }
 
 class _DelayedLayoutSettings extends LocalSettings {
@@ -559,6 +573,40 @@ void main() {
         expect(filters.isSaved(_note), isTrue);
       },
     );
+
+    test(
+      'history marks read synchronously and serializes writes through failure',
+      () async {
+        final delayed = _DelayedHistory();
+        final preferences = FilterPreferences(delayed)..unreadFirst = true;
+        sourceDiagnostics.clear();
+        addTearDown(sourceDiagnostics.clear);
+        final first = preferences.recordHistory(_note);
+        expect(preferences.readKeys, {_note.key});
+        final second = preferences.recordHistory(_thread);
+        expect(preferences.readKeys, {_note.key, _thread.key});
+        await Future<void>.delayed(Duration.zero);
+        expect(delayed.writes, [_note.key]);
+        delayed.gate.completeError(StateError('disk full'));
+        await first;
+        expect(sourceDiagnostics.events.single.source, SourceId.xhs);
+        await second;
+        expect(delayed.writes, [_note.key, _thread.key]);
+        expect((await delayed.historyItems()).single.key, _thread.key);
+      },
+    );
+
+    test('queued history clear precedes later reads', () async {
+      final delayed = _DelayedHistory();
+      final preferences = FilterPreferences(delayed)..unreadFirst = true;
+      final first = preferences.recordHistory(_note);
+      final clear = preferences.clearHistory();
+      final last = preferences.recordHistory(_thread);
+      delayed.gate.complete();
+      await Future.wait([first, clear, last]);
+      expect(preferences.readKeys, {_thread.key});
+      expect((await delayed.historyItems()).single.key, _thread.key);
+    });
 
     test('clearHistory clears readKeys and recordHistory bounds to 100', () async {
       await filters.setUnreadFirst(true);

@@ -303,15 +303,24 @@ class ProfileRef {
   };
 }
 
+final _ipPrefix = RegExp(r'^(?:IP\s*属地\s*[:：]\s*)+', caseSensitive: false);
+
+String _normalizeLocation(String value) =>
+    value.isEmpty ? '' : value.trim().replaceFirst(_ipPrefix, '');
+
 class Author {
   const Author({
     required this.ref,
     required this.id,
     required this.name,
+    this._location = '',
     this.avatar = '',
     this.avatarUrls = const <String>[],
     this.following = false,
   });
+
+  final String _location;
+  String get location => _normalizeLocation(_location);
 
   final ProfileRef ref;
   final String id;
@@ -324,6 +333,7 @@ class Author {
     final refJson = mapOf(json['ref']);
     final avatars = _authorAvatarUrls(json);
     return Author(
+      location: json['location'] as String? ?? '',
       ref: refJson.isEmpty
           ? ProfileRef(source: source, id: json['id']?.toString() ?? '')
           : ProfileRef.fromJson(refJson),
@@ -337,6 +347,7 @@ class Author {
 
   Map<String, Object?> toJson() => <String, Object?>{
     'ref': ref.toJson(),
+    if (location.isNotEmpty) 'location': location,
     'id': id,
     'name': name,
     if (avatar.isNotEmpty) 'avatar': avatar,
@@ -345,6 +356,7 @@ class Author {
   };
 
   Author copyWith({
+    String? location,
     ProfileRef? ref,
     String? id,
     String? name,
@@ -352,6 +364,7 @@ class Author {
     List<String>? avatarUrls,
     bool? following,
   }) => Author(
+    location: location ?? _location,
     ref: ref ?? this.ref,
     id: id ?? this.id,
     name: name ?? this.name,
@@ -511,6 +524,7 @@ class FeedItem {
     required this.title,
     required this.author,
     required this.stats,
+    this._location = '',
     this.summary = '',
     this.publishedAt,
     this.media = const <MediaItem>[],
@@ -519,6 +533,9 @@ class FeedItem {
     this.favorited = false,
     this.localSaved = false,
   });
+
+  final String _location;
+  String get location => _normalizeLocation(_location);
 
   final ContentRef ref;
   final String title;
@@ -543,6 +560,7 @@ class FeedItem {
   factory FeedItem.fromJson(Map<String, Object?> json) {
     final ref = ContentRef.fromJson(mapOf(json['ref']));
     return FeedItem(
+      location: json['location'] as String? ?? '',
       ref: ref,
       title: normalizeSocialText(json['title']?.toString() ?? ''),
       summary: normalizeSocialText(json['summary']?.toString() ?? ''),
@@ -561,6 +579,7 @@ class FeedItem {
 
   Map<String, Object?> toJson() => <String, Object?>{
     'ref': ref.toJson(),
+    if (location.isNotEmpty) 'location': location,
     'title': title,
     if (summary.isNotEmpty) 'summary': summary,
     'author': author.toJson(),
@@ -576,6 +595,7 @@ class FeedItem {
   };
 
   FeedItem copyWith({
+    String? location,
     String? title,
     String? summary,
     Author? author,
@@ -586,6 +606,7 @@ class FeedItem {
     bool? favorited,
     bool? localSaved,
   }) => FeedItem(
+    location: location ?? _location,
     ref: ref,
     title: title ?? this.title,
     summary: summary ?? this.summary,
@@ -631,6 +652,7 @@ class FeedComment {
     required this.ref,
     required this.author,
     required this.body,
+    this._location = '',
     this.publishedAt,
     this.floor = 0,
     this.likes = 0,
@@ -639,6 +661,9 @@ class FeedComment {
     this.media = const <MediaItem>[],
     this.replies = const <FeedComment>[],
   });
+
+  final String _location;
+  String get location => _normalizeLocation(_location);
 
   final ContentRef ref;
   final Author author;
@@ -655,6 +680,7 @@ class FeedComment {
   factory FeedComment.fromJson(Map<String, Object?> json, SourceId source) {
     final refJson = mapOf(json['ref']);
     return FeedComment(
+      location: json['location'] as String? ?? '',
       ref: refJson.isEmpty
           ? ContentRef(source: source, id: json['id']?.toString() ?? '')
           : ContentRef.fromJson(refJson),
@@ -674,12 +700,30 @@ class FeedComment {
     );
   }
 
+  Map<String, Object?> toJson() => <String, Object?>{
+    'ref': ref.toJson(),
+    if (location.isNotEmpty) 'location': location,
+    'author': author.toJson(),
+    'body': body,
+    if (publishedAt != null)
+      'publishedAt': publishedAt!.toUtc().toIso8601String(),
+    if (floor != 0) 'floor': floor,
+    if (likes != 0) 'likes': likes,
+    if (liked != null) 'liked': liked,
+    if (replyCount != 0) 'replyCount': replyCount,
+    if (media.isNotEmpty) 'media': media.map((item) => item.toJson()).toList(),
+    if (replies.isNotEmpty)
+      'replies': replies.map((reply) => reply.toJson()).toList(),
+  };
+
   FeedComment copyWith({
+    String? location,
     int? likes,
     bool? liked,
     List<MediaItem>? media,
     List<FeedComment>? replies,
   }) => FeedComment(
+    location: location ?? _location,
     ref: ref,
     author: author,
     body: body,

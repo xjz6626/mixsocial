@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mixsocial_core/mixsocial_core.dart';
+import 'package:mixsocial_mobile/src/media_cache_screen.dart';
+import 'package:mixsocial_mobile/src/media_tools.dart';
 import 'package:mixsocial_mobile/src/models.dart';
 import 'package:mixsocial_mobile/src/network_media.dart';
 
@@ -124,6 +126,66 @@ void main() {
       ],
     );
   });
+  test('small feed tiles use previews and retain high-quality fallback', () {
+    const media = MediaItem(kind: 'image', url: _primary, previewUrl: _preview);
+    expect(
+      mediaImageCandidates(
+        media,
+        SourceId.xhs,
+        MediaImageQuality.thumbnail,
+        targetWidth: 320,
+      ),
+      [_preview, _primary],
+    );
+    expect(
+      mediaImageCandidates(
+        media,
+        SourceId.xhs,
+        MediaImageQuality.thumbnail,
+        targetWidth: 900,
+      ),
+      [_primary, _preview],
+    );
+  });
+
+  testWidgets('disk cache stats refresh after confirmed clear', (tester) async {
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(_channel, (call) async {
+      calls.add(call.method);
+      if (call.method == 'media.clearDiskCache') return null;
+      expect(call.method, 'media.cacheStats');
+      return calls.length == 1
+          ? {'bytes': 3 * 1024 * 1024, 'fileCount': 7}
+          : {'bytes': 0, 'fileCount': 0};
+    });
+    messenger.setMockMethodCallHandler(
+      MediaTools.channel,
+      (call) async => call.method == 'cacheBytes' ? 0 : null,
+    );
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(_channel, null);
+      messenger.setMockMethodCallHandler(MediaTools.channel, null);
+    });
+    await tester.pumpWidget(const MaterialApp(home: MediaCacheScreen()));
+    await tester.pumpAndSettle();
+    expect(find.text('3.0 MiB'), findsOneWidget);
+    expect(find.text('7 项 · 上限 256 MiB'), findsOneWidget);
+    await tester.tap(find.text('清理图片缓存'));
+    await tester.pumpAndSettle();
+    expect(calls, ['media.cacheStats']);
+    await tester.tap(find.text('清理'));
+    await tester.pumpAndSettle();
+    expect(calls, [
+      'media.cacheStats',
+      'media.clearDiskCache',
+      'media.cacheStats',
+    ]);
+    expect(find.text('0 项 · 上限 256 MiB'), findsOneWidget);
+    expect(find.text('图片缓存已清理'), findsOneWidget);
+  });
+
   group('Android media', () {
     final android = TargetPlatformVariant.only(TargetPlatform.android);
     final calls = <MethodCall>[];
@@ -155,6 +217,82 @@ void main() {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(_channel, null);
     });
+
+    testWidgets('shares higher resolution pending and cached normalized URLs', (
+      tester,
+    ) async {
+      const full = SourceNetworkImage(
+        url: _primary,
+        source: SourceId.xhs,
+        maxDimension: 4096,
+      );
+      const small = SourceNetworkImage(
+        url: '//img.xhscdn.com/full#ignored',
+        source: SourceId.xhs,
+        maxDimension: 480,
+        fallbackUrls: [_preview],
+      );
+      await tester.pumpWidget(_host(const Stack(children: [full, small])));
+      expect(calls, hasLength(1));
+      pending.values.single.complete(_png);
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(_host(small));
+      expect(find.byType(Image), findsOneWidget);
+      expect(calls, hasLength(1));
+      expect(MediaCacheInfo.nativeEntries, 1);
+      expect(MediaCacheInfo.nativeBytes, _png.length);
+    }, variant: android);
+
+    testWidgets(
+      'fullscreen paints cached lower variant until original decodes',
+      (tester) async {
+        await tester.pumpWidget(
+          _host(
+            const SourceNetworkImage(
+              url: _primary,
+              source: SourceId.xhs,
+              maxDimension: 640,
+            ),
+          ),
+        );
+        pending.values.single.complete(_png);
+        await tester.pumpAndSettle();
+        await tester.pumpWidget(
+          _host(
+            const ProgressiveSourceNetworkImage(
+              media: MediaItem(kind: 'image', url: _primary),
+              source: SourceId.xhs,
+              quality: MediaImageQuality.original,
+              width: 120,
+              height: 160,
+              maxDimension: 4096,
+            ),
+          ),
+        );
+        expect(find.byType(Image), findsOneWidget);
+        expect(calls.last.arguments['maxDimension'], 4096);
+        pending.values.last.complete(_png);
+        await tester.pump();
+        await tester.pump();
+        final images = find.byType(Image);
+        final provider = tester.widget<Image>(images.last).image;
+        expect(provider, isA<ResizeImage>());
+        expect((provider as ResizeImage).policy, ResizeImagePolicy.fit);
+        expect(provider.width, 4096);
+        expect(provider.height, 4096);
+        await tester.runAsync(
+          () => precacheImage(
+            provider,
+            tester.element(images.last),
+          ).timeout(const Duration(seconds: 2)),
+        );
+        await tester.pumpAndSettle();
+        expect(images, findsOneWidget);
+        expect(MediaCacheInfo.nativeEntries, 1);
+        expect(calls, hasLength(2));
+      },
+      variant: android,
+    );
 
     testWidgets(
       'only tries distinct HTTPS URLs and respects native rejection',

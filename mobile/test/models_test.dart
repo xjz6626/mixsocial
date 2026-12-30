@@ -6,6 +6,54 @@ import 'package:mixsocial_mobile/src/xhs_scripts.dart';
 import 'package:mixsocial_mobile/src/xhs_web_source.dart';
 
 void main() {
+  test('location survives cache round trips and independent copies', () {
+    final detail = FeedDetail.fromJson({
+      'ref': {'source': 'zhihu', 'id': '1'},
+      'location': ' IP 属地： IP属地： 江苏 ',
+      'author': {'id': 'u', 'location': ' IP属地: 广东 '},
+      'comments': [
+        {
+          'id': 'c',
+          'body': 'root',
+          'location': ' IP 属地：四川 ',
+          'liked': false,
+          'replies': [
+            {
+              'id': 'r',
+              'body': 'reply',
+              'author': {'location': '北京'},
+            },
+          ],
+        },
+      ],
+    });
+    final item = detail.item.copyWith(liked: true);
+    final comment = detail.comments.single.copyWith(likes: 4);
+    final cached = FeedDetail.decode(
+      jsonEncode({
+        ...item.toJson(),
+        'comments': [comment.toJson()],
+      }),
+    );
+    expect(cached.item.location, '江苏');
+    expect(cached.item.author.copyWith(following: true).location, '广东');
+    expect(cached.item.author.toJson()['location'], '广东');
+    expect(cached.item.copyWith(location: 'IP属地：香港').location, '香港');
+    final root = cached.comments.single;
+    expect(root.location, '四川');
+    expect(root.liked, false);
+    expect(root.likes, 4);
+    expect(root.replies.single.location, isEmpty);
+    expect(root.replies.single.author.location, '北京');
+    expect(root.copyWith(location: '').toJson(), isNot(contains('location')));
+    final legacy = FeedItem.fromJson({
+      'ref': {'source': 'tieba', 'id': '1'},
+    });
+    expect(legacy.location, isEmpty);
+    expect(legacy.author.location, isEmpty);
+    expect(legacy.toJson(), isNot(contains('location')));
+  });
+
   test('parses Zhihu as a concrete source', () {
     expect(SourceId.parse('zhihu'), SourceId.zhihu);
     expect(

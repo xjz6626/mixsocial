@@ -214,7 +214,7 @@ func (p *Provider) Answers(ctx context.Context, ref domain.Ref, cursor string) (
 		offset = parsed
 	}
 	response, err := p.api.getMap(ctx, p.api.endpoints.APIV4+"/questions/"+url.PathEscape(ref.ID)+"/answers", url.Values{
-		"include": {"data[*].content,voteup_count,comment_count,created_time,updated_time,author,question"},
+		"include": {"data[*].content,voteup_count,comment_count,created_time,updated_time,author,question,ip_info"},
 		"offset":  {strconv.Itoa(offset)}, "limit": {strconv.Itoa(p.pageSize)}, "sort_by": {"default"},
 	})
 	if err != nil {
@@ -258,7 +258,7 @@ func (p *Provider) fetchContent(ctx context.Context, kind, id string) (map[strin
 	switch kind {
 	case "answer":
 		return p.api.getMap(ctx, p.api.endpoints.APIV4+"/answers/"+escaped, url.Values{
-			"include": {"content,voteup_count,comment_count,created_time,updated_time,author,question,favlists_count,thanks_count"},
+			"include": {"content,voteup_count,comment_count,created_time,updated_time,author,question,ip_info,favlists_count,thanks_count"},
 		})
 	case "article":
 		return p.api.getMap(ctx, p.api.endpoints.ZhuanlanAPI+"/articles/"+escaped, nil)
@@ -266,7 +266,7 @@ func (p *Provider) fetchContent(ctx context.Context, kind, id string) (map[strin
 		return p.api.getMap(ctx, p.api.endpoints.APIV4+"/pins/"+escaped, nil)
 	case "question":
 		response, err := p.api.getMap(ctx, p.api.endpoints.APIV4+"/questions/"+escaped+"/answers", url.Values{
-			"include": {"data[*].content,voteup_count,comment_count,created_time,updated_time,author,question"},
+			"include": {"data[*].content,voteup_count,comment_count,created_time,updated_time,author,question,ip_info"},
 			"offset":  {"0"}, "limit": {"5"}, "sort_by": {"default"},
 		})
 		if err != nil {

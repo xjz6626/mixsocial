@@ -71,6 +71,23 @@ const String xhsCommentStateHelpers = r'''
   };
   const noteDetail = (id) => field(field(field(window.__INITIAL_STATE__, 'note'), 'noteDetailMap'), id);
   const commentState = (detail) => field(detail, 'comments') || {};
+  const ipLocation = (entry) => {
+    const value = field(entry, 'ipLocation') || field(entry, 'ip_location');
+    return typeof value === 'string' ? value.trim() : '';
+  };
+  // Vue may replace both a root and its replies with partial objects.
+  // Keep the server location by comment ID, never by thread or author.
+  const commentLocations = (detail) => {
+    const locations = new Map();
+    const collect = (comment) => {
+      const id = commentId(comment);
+      const location = ipLocation(comment);
+      if (id && location) locations.set(id, location);
+      subComments(comment).forEach(collect);
+    };
+    list(commentState(detail)).forEach(collect);
+    return (comment) => ipLocation(comment) || locations.get(commentId(comment)) || '';
+  };
   const rootComments = (detail) => {
     const result = list(commentState(detail));
     for (const element of document.querySelectorAll('.parent-comment')) {

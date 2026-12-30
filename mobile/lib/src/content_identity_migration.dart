@@ -7,7 +7,23 @@ import 'models.dart';
 Future<void> migrateContentPreferences(
   SharedPreferencesAsync preferences,
   Iterable<FeedItem> stored,
-) async {
+) => migrateStoredContentPreferences(preferences, () async => stored);
+
+Future<void> migrateStoredContentPreferences(
+  SharedPreferencesAsync preferences,
+  Future<Iterable<FeedItem>> Function() loadStored, {
+  bool recoveryOnly = false,
+}) async {
+  const marker = 'storage.contentIdentity.version';
+  const recoveryMarker = 'storage.contentIdentity.recoveryVersion';
+  const version = 1;
+  if ((await preferences.getInt(marker) ?? 0) >= version) return;
+  // A fallback launch cannot migrate identities only available in SQLite.
+  if (recoveryOnly &&
+      (await preferences.getInt(recoveryMarker) ?? 0) >= version) {
+    return;
+  }
+
   final mappings = <String, Set<String>>{};
   void add(ContentRef ref) {
     if (ref.source == SourceId.zhihu) {
@@ -15,7 +31,7 @@ Future<void> migrateContentPreferences(
     }
   }
 
-  for (final item in stored) {
+  for (final item in await loadStored()) {
     add(item.ref);
   }
   void collect(Object? value) {
@@ -68,4 +84,5 @@ Future<void> migrateContentPreferences(
       if (value != null) await preferences.remove(key);
     }
   }
+  await preferences.setInt(recoveryOnly ? recoveryMarker : marker, version);
 }

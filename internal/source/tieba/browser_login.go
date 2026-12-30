@@ -144,6 +144,7 @@ func (p *Provider) browserLoginStatus(ctx context.Context) (source.LoginStatus, 
 }
 
 func (p *Provider) Close() error {
+	p.client.CloseIdleConnections()
 	p.closeBrowserLogin()
 	return nil
 }

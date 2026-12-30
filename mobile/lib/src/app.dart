@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'app_controller.dart';
 import 'design_system.dart';
 import 'home_screen.dart';
+import 'models.dart';
 import 'source_diagnostics.dart';
 
 class MixsocialApp extends StatefulWidget {
@@ -25,6 +26,15 @@ class _MixsocialAppState extends State<MixsocialApp> {
     // Never hold the first frame for a remote platform. Cached content or the
     // loading skeleton appears immediately while sources refresh behind it.
     unawaited(controller.refresh());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      unawaited(
+        controller.settings.runMaintenance().catchError(
+          (Object error) =>
+              sourceDiagnostics.record(SourceId.all, '缓存写入', error),
+        ),
+      );
+    });
     return controller;
   }
 

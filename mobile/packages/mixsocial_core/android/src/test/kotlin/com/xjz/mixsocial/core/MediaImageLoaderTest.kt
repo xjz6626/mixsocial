@@ -13,17 +13,26 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class MediaImageLoaderTest {
-    private val bytes = byteArrayOf(1, 2, 3)
+    @get:Rule val temp = TemporaryFolder()
+    private var bytes = byteArrayOf(1, 2, 3)
     private val opened = CopyOnWriteArrayList<Connection>()
     private var redirect: String? = null
     private val started = CountDownLatch(4)
-    private val loader = MediaImageLoader(
-        open = { url -> Connection(url).also { opened.add(it) } },
-        normalize = { data, _ -> data },
-    )
+    private val loader by lazy {
+        MediaImageLoader(
+            cache = ImageDiskCache(temp.newFolder()),
+            open = { url -> Connection(url).also { opened.add(it) } },
+            normalize = { data, _ ->
+                check(data.size == 3) { "Animation was normalized" }
+                data
+            },
+        )
+    }
 
     private inner class Connection(url: URL) : HttpURLConnection(url) {
         val disconnected = CountDownLatch(1)
@@ -46,10 +55,11 @@ class MediaImageLoaderTest {
 
     @After fun close() = loader.close()
 
-    private fun fetch(url: String, source: String = "xhs", id: String = "image"): LinkedBlockingQueue<Result<ByteArray>> {
+    private fun fetch(url: String, source: String = "xhs", id: String = "image", size: Int = 2048): LinkedBlockingQueue<Result<ByteArray>> {
         val replies = LinkedBlockingQueue<Result<ByteArray>>()
         loader.fetchImage(id, mapOf(
             "url" to url,
+            "maxDimension" to size,
             "source" to source,
             "headers" to mapOf(
                 "Authorization" to "secret", "Cookie" to "session", "Referer" to "https://other.com",
@@ -126,7 +136,7 @@ class MediaImageLoaderTest {
     }
 
     @Test fun cancelsQueuedAndRunningWorkAndAllowsIdReuse() {
-        val running = (1..4).map { fetch("https://xhscdn.com/block", id = "$it") }
+        val running = (1..4).map { fetch("https://xhscdn.com/block?n=$it", id = "$it") }
         assertTrue(started.await(5, TimeUnit.SECONDS))
         val queued = fetch("https://xhscdn.com/queued")
         loader.cancel("image")
@@ -139,7 +149,7 @@ class MediaImageLoaderTest {
     }
 
     @Test fun closeDisconnectsAllWorkersWithoutStartingQueuedDownloads() {
-        val running = (1..4).map { fetch("https://xhscdn.com/block", id = "$it") }
+        val running = (1..4).map { fetch("https://xhscdn.com/block?n=$it", id = "$it") }
         assertTrue(started.await(5, TimeUnit.SECONDS))
         val waiting = fetch("https://xhscdn.com/queued")
         loader.close()
@@ -149,5 +159,104 @@ class MediaImageLoaderTest {
         assertTrue(waiting.await().exceptionOrNull() is CancellationException)
         assertTrue(opened.all { it.disconnected.count == 0L })
         assertFalse(opened.any { it.url.path == "/queued" })
+    }
+
+    @Test fun reusesSourceAcrossSizesAndNormalizedUrls() {
+        val first = fetch("https://IMG.xhscdn.com:443/a#fragment", size = 480)
+        val second = fetch("https://img.xhscdn.com/a", id = "second", size = 4096)
+        assertArrayEquals(bytes, first.await().getOrThrow())
+        assertArrayEquals(bytes, second.await().getOrThrow())
+        assertEquals(1, opened.size)
+        assertEquals(mapOf("bytes" to 3L, "fileCount" to 1L), loader.cache.stats())
+    }
+
+    private fun ImageDiskCache.read(key: String) = open(key)?.use { it.readBytes() }
+
+    @Test fun diskSurvivesRestartAndEvictsLeastRecentlyRead() {
+        val dir = temp.newFolder()
+        val cache = ImageDiskCache(dir, 6)
+        cache.write("a") { it.write(bytes) }.close()
+        cache.write("b") { it.write(bytes) }.close()
+        val restarted = ImageDiskCache(dir, 6)
+        assertArrayEquals(bytes, restarted.read("a"))
+        restarted.write("c") { it.write(bytes) }.close()
+        assertEquals(null, restarted.read("b"))
+        assertArrayEquals(bytes, restarted.read("a"))
+        assertArrayEquals(bytes, restarted.read("c"))
+        assertEquals(6L, restarted.stats()["bytes"])
+        val before = restarted.generation
+        restarted.clear()
+        restarted.write("late", before) { it.write(bytes) }.close()
+        assertEquals(0L, restarted.stats()["fileCount"])
+        assertTrue(dir.listFiles()!!.isEmpty())
+    }
+
+    @Test fun rejectsInvalidDownloadAndAllowsFreshRetry() {
+        bytes = byteArrayOf(0)
+        assertTrue(fetch("https://xhscdn.com/retry").await().isFailure)
+        assertEquals(0L, loader.cache.stats()["fileCount"])
+        bytes = byteArrayOf(1, 2, 3)
+        assertArrayEquals(bytes, fetch("https://xhscdn.com/retry").await().getOrThrow())
+        assertEquals(2, opened.size)
+    }
+
+    @Test fun clearDuringWriteLeavesNoPartialFileOrStaleEntry() {
+        val dir = temp.newFolder()
+        val cache = ImageDiskCache(dir)
+        val input = cache.write("image") {
+            it.write(bytes)
+            assertEquals(null, cache.open("image"))
+            assertEquals(0L, cache.stats()["bytes"])
+            cache.clear()
+        }
+        assertArrayEquals(bytes, input.use { it.readBytes() })
+        assertTrue(dir.listFiles()!!.isEmpty())
+        assertThrows(java.io.IOException::class.java) {
+            cache.write("broken") {
+                it.write(bytes)
+                throw java.io.IOException("interrupted")
+            }
+        }
+        assertTrue(dir.listFiles()!!.isEmpty())
+    }
+
+    @Test fun preservesAnimatedGifAndWebpWithoutNormalization() {
+        val header = "GIF89a".toByteArray() + byteArrayOf(1, 0, 1, 0, 0, 0, 0)
+        val frame = byteArrayOf(0x21, -7, 4, 0, 1, 0, 0, 0,
+            0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x2c, 1, 0)
+        assertFalse(isAnimatedImage(header + frame + 0x3b.toByte()))
+        bytes = header + frame + frame + 0x3b.toByte()
+        assertArrayEquals(bytes, fetch("https://xhscdn.com/a.gif").await().getOrThrow())
+        val riff = "RIFF".toByteArray() + byteArrayOf(30, 0, 0, 0) + "WEBP".toByteArray()
+        assertFalse(isAnimatedImage(riff + "VP8 ".toByteArray() + byteArrayOf(4, 0, 0, 0) + "ANIM".toByteArray()))
+        bytes = riff + "VP8X".toByteArray() + byteArrayOf(1, 0, 0, 0, 2, 0) +
+            "ANIM".toByteArray() + byteArrayOf(6, 0, 0, 0) + ByteArray(6)
+        assertArrayEquals(bytes, fetch("https://xhscdn.com/a.webp").await().getOrThrow())
+    }
+
+    @Test fun readsExifInBothByteOrdersAndBoundsOffsets() {
+        val header = byteArrayOf(-1, -40, -1, -32, 0, 2, -1, -31, 0, 30) + "Exif".toByteArray() + ByteArray(2)
+        val little = header + byteArrayOf(73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0)
+        val big = header + byteArrayOf(77, 77, 0, 42, 0, 0, 0, 8, 0, 1, 1, 18, 0, 3, 0, 0, 0, 1, 0, 7, 0, 0)
+        assertEquals(6, jpegOrientation(little))
+        assertEquals(7, jpegOrientation(big))
+        for (length in little.indices) assertEquals(1, jpegOrientation(little.copyOf(length)))
+        little[header.size + 7] = 127
+        assertEquals(1, jpegOrientation(little))
+    }
+
+    @Test fun boundsSampledPixelsAndReleasesPermits() {
+        for (size in listOf(8192, 65536, Int.MAX_VALUE)) {
+            val sample = DecodeBudget.sampleSize(size, size, 4096, true)
+            val edge = (size.toLong() + sample - 1) / sample
+            assertTrue(edge * edge * 8 <= DecodeBudget.LIMIT)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            DecodeBudget.withBytes(8192L * 8192 * 4) { error("over budget") }
+        }
+        assertThrows(IllegalStateException::class.java) {
+            DecodeBudget.withBytes(DecodeBudget.LIMIT) { error("decode failed") }
+        }
+        assertEquals(1, DecodeBudget.withBytes(DecodeBudget.LIMIT) { 1 })
     }
 }

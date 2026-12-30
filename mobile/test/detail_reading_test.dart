@@ -2,7 +2,11 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mixsocial_core/mixsocial_core.dart';
 import 'package:mixsocial_mobile/src/app_controller.dart';
+import 'package:mixsocial_mobile/src/reading_preferences.dart';
+import 'package:mixsocial_mobile/src/reading_state_store.dart';
+import 'package:mixsocial_mobile/src/zhihu_source.dart';
 import 'package:mixsocial_mobile/src/detail_screen.dart';
 import 'package:mixsocial_mobile/src/local_settings.dart';
 import 'package:mixsocial_mobile/src/models.dart';
@@ -28,6 +32,64 @@ FeedComment _comment(String text) => FeedComment(
   author: _note.author,
   body: text,
 );
+
+class _PendingReading extends ReadingStateStore {
+  final result = Completer<ReadingState?>();
+  bool started = false;
+
+  @override
+  Future<ReadingState?> get(String itemKey) {
+    started = true;
+    return result.future;
+  }
+}
+
+class _PendingPreferences extends ReadingPreferencesStore {
+  final result = Completer<ReadingPreferences>();
+  bool started = false;
+
+  @override
+  Future<ReadingPreferences> read() {
+    started = true;
+    return result.future;
+  }
+}
+
+class _Zhihu implements ZhihuSource {
+  final body = Completer<FeedDetail>();
+  final comments = Completer<FeedDetail>();
+  final calls = <String>[];
+  final cancelled = <String>[];
+
+  @override
+  Set<SourceCapability> get capabilities => {};
+
+  @override
+  Future<FeedDetail> detail(ContentRef ref) {
+    calls.add('body');
+    CoreRequest.current!.onCancel = () => cancelled.add('body');
+    return body.future;
+  }
+
+  @override
+  Future<FeedDetail> detailPage(
+    ContentRef ref, {
+    String cursor = '',
+    bool reverse = false,
+    bool onlyOriginalPoster = false,
+  }) {
+    if (cursor.isEmpty) return detail(ref);
+    CoreRequest.current!.onCancel = () => cancelled.add(cursor);
+    calls.add(cursor);
+    if (calls.length == 2) return comments.future;
+    return Future.value(
+      FeedDetail(item: _note, body: '', comments: [_comment('重试成功')]),
+    );
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 class _XhsSource implements XhsWebSource {
   @override
@@ -116,6 +178,121 @@ void main() {
     controller = _Controller();
   });
   tearDown(() => controller.dispose());
+
+  group('Zhihu detail', () {
+    late _Zhihu source;
+    late FeedItem item;
+
+    Future<void> show(WidgetTester tester, String kind) async {
+      source = _Zhihu();
+      item = FeedItem(
+        ref: ContentRef(source: SourceId.zhihu, id: '42', kind: kind),
+        title: '知乎内容',
+        author: _note.author,
+        stats: const ItemStats(comments: 1),
+      );
+      final reader = MixsocialController(
+        xhs: _XhsSource(),
+        tieba: _TiebaSource(),
+        zhihu: source,
+        settings: LocalSettings(SharedPreferencesAsync()),
+      );
+      addTearDown(reader.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DetailScreen(controller: reader, initialItem: item),
+        ),
+      );
+    }
+
+    void finishBody() => source.body.complete(
+      FeedDetail(item: item, body: '知乎正文', commentsPending: true),
+    );
+
+    testWidgets(
+      'answer renders while concurrent initial comments are pending',
+      (tester) async {
+        await show(tester, 'answer');
+        expect(source.calls, ['body', 'initial-comments']);
+        finishBody();
+        await tester.pump();
+        await tester.pump();
+        expect(find.text('知乎正文', findRichText: true), findsOneWidget);
+        source.comments.complete(
+          FeedDetail(item: item, body: '', comments: [_comment('首条评论')]),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text('首条评论', findRichText: true), findsOneWidget);
+        expect(source.calls, ['body', 'initial-comments']);
+      },
+    );
+
+    testWidgets('early article comment failure retries independently', (
+      tester,
+    ) async {
+      await show(tester, 'article');
+      expect(source.calls, ['body', 'initial-comments']);
+      source.comments.completeError(StateError('offline'));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      finishBody();
+      await tester.pumpAndSettle();
+      expect(find.text('知乎正文', findRichText: true), findsOneWidget);
+      expect(find.textContaining('评论加载失败'), findsOneWidget);
+      await tester.ensureVisible(find.text('重试'));
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+      expect(find.text('重试成功', findRichText: true), findsOneWidget);
+      expect(source.calls, ['body', 'initial-comments', 'initial-comments']);
+    });
+
+    testWidgets('disposing a pin cancels both pending requests', (
+      tester,
+    ) async {
+      await show(tester, 'pin');
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(source.cancelled, unorderedEquals(['body', 'initial-comments']));
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('questions wait for commentsPending', (tester) async {
+      await show(tester, 'question');
+      expect(source.calls, ['body']);
+      finishBody();
+      await tester.pump();
+      expect(source.calls, ['body', 'initial-comments']);
+      source.comments.complete(FeedDetail(item: item, body: ''));
+      await tester.pumpAndSettle();
+    });
+  });
+
+  testWidgets('XHS starts both reading stores and detail together', (
+    tester,
+  ) async {
+    final reading = _PendingReading();
+    final preferences = _PendingPreferences();
+    var requested = false;
+    controller.onDetail = (cursor) async {
+      requested = true;
+      return const FeedDetail(item: _note, body: '正文');
+    };
+    await tester.pumpWidget(
+      MaterialApp(
+        home: DetailScreen(
+          controller: controller,
+          initialItem: _note,
+          readingStore: reading,
+          preferencesStore: preferences,
+        ),
+      ),
+    );
+    expect(requested, isTrue);
+    expect(reading.started, isTrue);
+    expect(preferences.started, isTrue);
+    reading.result.complete(null);
+    preferences.result.complete(const ReadingPreferences());
+    await tester.pumpAndSettle();
+  });
 
   testWidgets(
     'body remains readable when first comments fail and retry does not refetch body',

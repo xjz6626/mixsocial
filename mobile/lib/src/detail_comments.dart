@@ -459,20 +459,43 @@ class _CommentTile extends StatelessWidget {
               children: <Widget>[
                 Row(
                   children: <Widget>[
-                    Flexible(
-                      child: Text(
-                        comment.author.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.labelLarge,
+                    Expanded(
+                      child: Wrap(
+                        spacing: 6,
+                        runSpacing: 2,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            comment.author.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.labelLarge,
+                          ),
+                          if (comment.author.id.isNotEmpty &&
+                              comment.author.id == originalPosterId)
+                            const Badge(label: Text('楼主')),
+                          if (comment.floor > 0 || comment.publishedAt != null)
+                            Text(
+                              <String>[
+                                if (comment.floor > 0) '${comment.floor}楼',
+                                if (comment.publishedAt != null)
+                                  _commentTime(comment.publishedAt!),
+                              ].join(' · '),
+                              style: Theme.of(context).textTheme.labelSmall
+                                  ?.copyWith(
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.outline,
+                                  ),
+                            ),
+                          ?detailLocation(
+                            context,
+                            comment.location,
+                            comment.author,
+                          ),
+                        ],
                       ),
                     ),
-                    if (comment.author.id.isNotEmpty &&
-                        comment.author.id == originalPosterId) ...<Widget>[
-                      const SizedBox(width: 6),
-                      const Badge(label: Text('楼主')),
-                    ],
-                    const Spacer(),
                     if (hasAuthorIdentity(comment.author))
                       IconButton(
                         tooltip: '关注与屏蔽评论作者',
@@ -483,16 +506,6 @@ class _CommentTile extends StatelessWidget {
                         ),
                         icon: const Icon(Icons.more_horiz, size: 18),
                       ),
-                    Text(
-                      <String>[
-                        if (comment.floor > 0) '${comment.floor}楼',
-                        if (comment.publishedAt != null)
-                          _commentTime(comment.publishedAt!),
-                      ].join(' · '),
-                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                        color: Theme.of(context).colorScheme.outline,
-                      ),
-                    ),
                   ],
                 ),
                 const SizedBox(height: 4),
@@ -567,6 +580,11 @@ class _CommentTile extends StatelessWidget {
                                               ),
                                             ]
                                           : const <InlineSpan>[],
+                                    ),
+                                    ?detailLocation(
+                                      context,
+                                      reply.location,
+                                      reply.author,
                                     ),
                                     if (reply.media.isNotEmpty) ...<Widget>[
                                       const SizedBox(height: 6),

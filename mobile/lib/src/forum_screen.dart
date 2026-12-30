@@ -522,8 +522,7 @@ class _ForumScreenState extends State<ForumScreen> {
   }
 
   Future<void> _open(FeedItem item) async {
-    await widget.controller.recordHistory(item);
-    if (!mounted) return;
+    unawaited(widget.controller.recordHistory(item));
     await Navigator.push<void>(
       context,
       MaterialPageRoute<void>(

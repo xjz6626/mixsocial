@@ -2,9 +2,11 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mixsocial_mobile/src/content_identity_migration.dart';
 import 'package:mixsocial_mobile/src/local_database.dart';
 import 'package:mixsocial_mobile/src/local_settings.dart';
 import 'package:mixsocial_mobile/src/models.dart';
+import 'package:mixsocial_mobile/src/source_diagnostics.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/in_memory_shared_preferences_async.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_async_platform_interface.dart';
@@ -54,6 +56,24 @@ class _FailingLibraryPreferences extends SharedPreferencesAsync {
   }
 }
 
+class _CountingPreferences extends SharedPreferencesAsync {
+  final keyReads = <Set<String>?>[];
+  int get scans => keyReads.where((keys) => keys == null).length;
+  final snapshots = <String>[];
+
+  @override
+  Future<Set<String>> getKeys({Set<String>? allowList}) {
+    keyReads.add(allowList);
+    return super.getKeys(allowList: allowList);
+  }
+
+  @override
+  Future<void> setString(String key, String value) {
+    if (key.endsWith('.recovery.v1')) snapshots.add(key);
+    return super.setString(key, value);
+  }
+}
+
 void main() {
   sqfliteFfiInit();
 
@@ -70,6 +90,123 @@ void main() {
   });
 
   tearDown(() => database.close());
+
+  test(
+    'v3 upgrades to v4 with both reverse indexes and defers maintenance',
+    () async {
+      final dir = await Directory('build').createTemp('upgrade-');
+      addTearDown(() => dir.delete(recursive: true));
+      final path = '${dir.path}/library.db';
+      Future<LocalDatabase> open() => LocalDatabase.open(
+        factory: databaseFactoryFfi,
+        databasePath: path,
+        clock: () => now,
+      );
+      final original = await open();
+      await original.setSaved(_item(1), true);
+      await original.saveFeedCache(SourceId.all, FeedChannel.hot, [
+        _item(1),
+        _item(2),
+      ]);
+      final raw = await databaseFactoryFfi.openDatabase(path);
+      for (final table in ['feed_entries', 'collection_items']) {
+        await raw.execute('DROP INDEX ${table}_item');
+      }
+      await raw.delete('content_search');
+      await raw.setVersion(3);
+      await original.close();
+
+      now = now.add(const Duration(days: 8));
+      final upgraded = await open();
+      addTearDown(upgraded.close);
+      final sql = await databaseFactoryFfi.openDatabase(path);
+      expect(await sql.getVersion(), 4);
+      for (final table in ['feed_entries', 'collection_items']) {
+        final indexes = await sql.rawQuery('PRAGMA index_list($table)');
+        expect(indexes.map((row) => row['name']), contains('${table}_item'));
+        final columns = await sql.rawQuery('PRAGMA index_info(${table}_item)');
+        expect(columns.single['name'], 'item_key');
+      }
+      expect(await sql.query('feed_entries'), hasLength(2));
+      expect(await sql.query('content_search'), isEmpty);
+      await upgraded.addHistory(_item(3));
+      await sql.delete('library_entries', where: "kind = 'history'");
+      await upgraded.addHistory(_item(4));
+      expect(await sql.query('content_items'), hasLength(4));
+      await upgraded.runMaintenance();
+      expect(await sql.query('feed_entries'), isEmpty);
+      expect(
+        (await sql.query('content_items')).map((row) => row['item_key']),
+        unorderedEquals([_item(1).key, _item(4).key]),
+      );
+      expect(
+        (await upgraded.searchLibrary('主题')).map((item) => item.key),
+        unorderedEquals([_item(1).key, _item(4).key]),
+      );
+      await upgraded.runMaintenance();
+      expect(await sql.query('content_search'), hasLength(2));
+      await sql.update('content_items', {'payload': '{broken'});
+      expect(await upgraded.savedItemKeys(), [_item(1).key]);
+      expect(await upgraded.historyItemKeys(), [_item(4).key]);
+    },
+  );
+
+  test('library keys follow touch order and deduplicate visits', () async {
+    await database.setSaved(_item(1), true);
+    await database.setSaved(_item(2), true);
+    await database.addHistory(_item(2));
+    await database.addHistory(_item(3));
+    await database.addHistory(_item(2));
+    expect(await database.savedItemKeys(), [_item(2).key, _item(1).key]);
+    expect(await database.historyItemKeys(), [_item(2).key, _item(3).key]);
+  });
+
+  test(
+    'completed identity migration skips stored items and key enumeration',
+    () async {
+      SharedPreferencesAsyncPlatform.instance =
+          InMemorySharedPreferencesAsync.empty();
+      final prefs = _CountingPreferences();
+      var loads = 0;
+      Future<void> migrate() =>
+          migrateStoredContentPreferences(prefs, () async {
+            loads++;
+            return [_item(1)];
+          });
+      await migrate();
+      await migrate();
+      expect(loads, 1);
+      expect(prefs.scans, 1);
+    },
+  );
+
+  test(
+    'rapid writes share a checkpoint and clean snapshots survive restart',
+    () async {
+      SharedPreferencesAsyncPlatform.instance =
+          InMemorySharedPreferencesAsync.empty();
+      final prefs = _CountingPreferences();
+      Future<LocalSettings> start() =>
+          LocalSettings.create(preferences: prefs, database: database);
+      final settings = await start();
+      expect(prefs.snapshots, hasLength(2));
+      prefs.snapshots.clear();
+      await Future.wait([
+        for (var i = 0; i < 5; i++) settings.addHistory(_item(i)),
+      ]);
+      expect(prefs.snapshots, ['library.history.recovery.v1']);
+      expect(
+        (await LocalSettings(prefs).historyItems()).map((item) => item.key),
+        await database.historyItemKeys(),
+      );
+      await start();
+      expect(prefs.scans, 1);
+      expect(prefs.snapshots, hasLength(1));
+      await prefs.remove('library.saved.recovery.v1');
+      await start();
+      expect(prefs.snapshots.last, 'library.saved.recovery.v1');
+    },
+  );
 
   test(
     'unchanged cache causes zero SQLite changes and changed content keeps tags',
@@ -631,6 +768,27 @@ void main() {
       database: database,
     );
     expect((await restored.historyItems()).single.key, _item(2).key);
+  });
+
+  test('failed snapshot stays dirty and is repaired on restart', () async {
+    SharedPreferencesAsyncPlatform.instance =
+        InMemorySharedPreferencesAsync.empty();
+    var failWrites = false;
+    final prefs = _FailingLibraryPreferences(recoveryFails: () => failWrites);
+    final settings = await LocalSettings.create(
+      preferences: prefs,
+      database: database,
+    );
+    sourceDiagnostics.clear();
+    addTearDown(sourceDiagnostics.clear);
+    failWrites = true;
+    await settings.addHistory(_item(1));
+    expect(sourceDiagnostics.events.single.operation, '缓存写入');
+    expect(await database.historyItemKeys(), [_item(1).key]);
+    expect(await LocalSettings(prefs).historyItems(), isEmpty);
+    failWrites = false;
+    await LocalSettings.create(preferences: prefs, database: database);
+    expect(await LocalSettings(prefs).historyItemKeys(), [_item(1).key]);
   });
 
   test('a failed fallback write cannot change visible saved items', () async {

@@ -40,6 +40,8 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
   final Map<SourceId, ScrollController> _scrollControllers =
       <SourceId, ScrollController>{};
+  final _pendingOffsets = <SourceId>{};
+  bool _accountVisited = false;
   final ScrollController _searchScrollController = ScrollController();
   final Map<String, double> _sessionOffsets = {};
 
@@ -62,7 +64,10 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
           : _scrollControllers[widget.controller.source];
       if (scroll?.hasClients ?? false) {
         scroll!.jumpTo(
-          (_sessionOffsets[key] ?? 0).clamp(0, scroll.position.maxScrollExtent),
+          (_sessionOffsets[key] ?? scroll.initialScrollOffset).clamp(
+            0,
+            scroll.position.maxScrollExtent,
+          ),
         );
       }
     });
@@ -92,6 +97,7 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
   @override
   void restoreState(RestorationBucket? oldBucket, bool initialRestore) {
     registerForRestoration(_restorableDestination, 'destination');
+    if (_destination == 2) _accountVisited = true;
   }
 
   @override
@@ -105,7 +111,7 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
     _searchScrollController.addListener(
       () => _loadMoreNearEnd(_searchScrollController),
     );
-    unawaited(_prepareScrollControllers());
+    unawaited(_prepareScrollController(widget.controller.source));
     unawaited(_loadSearchHistory(_historySource));
     _linkSubscription = _incomingLinks.events.listen((event) {
       if (_pendingLinks.length >= 8) _pendingLinks.removeAt(0);
@@ -170,23 +176,20 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
     }
   }
 
-  Future<void> _prepareScrollControllers() async {
-    final offsets = await Future.wait<double>(
-      SourceId.values.map(widget.controller.settings.scrollOffsetFor),
-    );
-    if (!mounted) return;
-    for (var index = 0; index < SourceId.values.length; index++) {
-      final source = SourceId.values[index];
-      final scrollController = ScrollController(
-        initialScrollOffset: offsets[index],
-      );
-      scrollController.addListener(() {
-        _scheduleScrollSave(source, scrollController);
-        _loadMoreNearEnd(scrollController);
-      });
-      _scrollControllers[source] = scrollController;
+  Future<void> _prepareScrollController(SourceId source) async {
+    if (_scrollControllers.containsKey(source) ||
+        !_pendingOffsets.add(source)) {
+      return;
     }
-    setState(() {});
+    final offset = await widget.controller.settings.scrollOffsetFor(source);
+    _pendingOffsets.remove(source);
+    if (!mounted) return;
+    final scroll = ScrollController(initialScrollOffset: offset);
+    scroll.addListener(() {
+      _scheduleScrollSave(source, scroll);
+      _loadMoreNearEnd(scroll);
+    });
+    setState(() => _scrollControllers[source] = scroll);
   }
 
   void _controllerChanged() {
@@ -194,6 +197,7 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
     final source = widget.controller.source;
     if (source != _historySource) {
       _historySource = source;
+      unawaited(_prepareScrollController(source));
       unawaited(_loadSearchHistory(source));
     }
     setState(() {});
@@ -396,7 +400,10 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
     if (value == 1) widget.controller.enterSearch();
     _searchNavigationVersion++;
     unawaited(HapticFeedback.selectionClick());
-    setState(() => _destination = value);
+    setState(() {
+      _destination = value;
+      if (value == 2) _accountVisited = true;
+    });
     if (leavingSearch) await widget.controller.restoreFeed();
     if (mounted) {
       if (value == 1) {
@@ -411,8 +418,7 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
   }
 
   Future<void> _openItemAsync(FeedItem item) async {
-    await widget.controller.recordHistory(item);
-    if (!mounted) return;
+    unawaited(widget.controller.recordHistory(item));
     await Navigator.push<void>(
       context,
       MaterialPageRoute<void>(
@@ -479,7 +485,7 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
   @override
   Widget build(BuildContext context) {
     final controller = widget.controller;
-    final feedReady = _scrollControllers.isNotEmpty;
+    final feedReady = _scrollControllers.containsKey(controller.source);
 
     final cards = HomeFeedCards(
       controller: controller,
@@ -526,7 +532,10 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
         onRemoveHistory: _removeSearchHistory,
         onClearHistory: _clearSearchHistory,
       ),
-      AccountScreen(controller: controller),
+      if (_accountVisited)
+        AccountScreen(controller: controller)
+      else
+        const SizedBox.shrink(),
     ];
 
     return HomeScaffold(

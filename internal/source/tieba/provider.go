@@ -65,6 +65,7 @@ type Provider struct {
 	sessionMu    sync.RWMutex
 	session      sessionData
 	sessionErr   error
+	directory    *forumDirectory
 	hotMu        sync.RWMutex
 	hotItems     map[string]domain.Item
 	browserMu    sync.Mutex
@@ -75,6 +76,16 @@ func New(config Config) *Provider {
 	client := config.Client
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	if client.Transport == nil {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.MaxIdleConnsPerHost = 8
+		transport.MaxConnsPerHost = 8
+		transport.MaxIdleConns = 32
+		transport.ForceAttemptHTTP2 = true
+		owned := *client
+		owned.Transport = transport
+		client = &owned
 	}
 	pageSize := config.PageSize
 	if pageSize <= 0 {
@@ -221,28 +232,52 @@ func forumBatchCursor(cursor string) (page, offset int, more bool) {
 }
 
 func (p *Provider) feedForums(ctx context.Context, forums []string, cursor string, sortType int) (domain.Page, error) {
+	// Leave time to merge and deliver partial results before the caller expires.
+	batch := ctx
+	if len(forums) > 1 {
+		budget := 8 * time.Second
+		if deadline, ok := ctx.Deadline(); ok {
+			budget = min(budget, time.Until(deadline)*4/5)
+		}
+		var cancel context.CancelFunc
+		batch, cancel = context.WithTimeout(ctx, budget)
+		defer cancel()
+	}
 	type result struct {
-		page domain.Page
-		err  error
-		name string
+		index int
+		page  domain.Page
+		err   error
 	}
-	results := make([]result, len(forums))
-	var wg sync.WaitGroup
+	completed := make(chan result, len(forums))
+	results := make([]*result, len(forums))
 	for index, forum := range forums {
-		wg.Add(1)
-		go func(forum string) {
-			defer wg.Done()
-			page, err := p.searchForum(ctx, forum, cursor, sortType)
-			results[index] = result{page: page, err: err, name: forum}
-		}(forum)
+		go func() {
+			page, err := p.searchForum(batch, forum, cursor, sortType)
+			completed <- result{index, page, err}
+		}()
 	}
-	wg.Wait()
-
+	// Keep forum order for ties, even when the transport ignores cancellation.
+collect:
+	for range results {
+		select {
+		case r := <-completed:
+			results[r.index] = &r
+		case <-batch.Done():
+			if ctx.Err() != nil {
+				return domain.Page{}, ctx.Err()
+			}
+			break collect
+		}
+	}
 	var page domain.Page
 	var failures []string
-	for _, result := range results {
+	for index, result := range results {
+		if result == nil {
+			failures = append(failures, forums[index]+"吧: "+batch.Err().Error())
+			continue
+		}
 		if result.err != nil {
-			failures = append(failures, result.name+"吧: "+result.err.Error())
+			failures = append(failures, forums[index]+"吧: "+result.err.Error())
 			continue
 		}
 		page.Items = append(page.Items, result.page.Items...)
@@ -479,9 +514,7 @@ func decodeThreadsResponse(body []byte, forum string, pageNumber int) (domain.Pa
 	for _, encoded := range allBytes(data, 7) {
 		item, parseErr := decodeThread(encoded, forum)
 		if parseErr == nil && item.Ref.ID != "" && item.Title != "" {
-			if author, ok := users[item.Author.ID]; ok {
-				item.Author = author
-			}
+			item.Author = resolveAuthor(item.Author, users)
 			page.Items = append(page.Items, item)
 		}
 	}
@@ -583,9 +616,7 @@ func decodePostsResponse(body []byte, ref domain.Ref, pageNumber int) (domain.De
 	}
 	item.Ref = ref
 	users := decodeUsers(allBytes(data, 13))
-	if author, ok := users[item.Author.ID]; ok {
-		item.Author = author
-	}
+	item.Author = resolveAuthor(item.Author, users)
 	posts := allBytes(data, 6)
 	var detail domain.Detail
 	detail.Item = item
@@ -613,17 +644,13 @@ func decodePostsResponse(body []byte, ref domain.Ref, pageNumber int) (domain.De
 		if parseErr != nil {
 			continue
 		}
-		if author, ok := users[post.Author.ID]; ok {
-			post.Author = author
-		}
-		for index := range post.Replies {
-			if author, ok := users[post.Replies[index].Author.ID]; ok {
-				post.Replies[index].Author = author
-			}
-		}
 		if post.Floor == 1 {
 			applyMainPost(&detail, post, users)
 			continue
+		}
+		post.Author = resolveAuthor(post.Author, users)
+		for index := range post.Replies {
+			post.Replies[index].Author = resolveAuthor(post.Replies[index].Author, users)
 		}
 		detail.Comments = append(detail.Comments, post)
 	}
@@ -668,13 +695,16 @@ func decodeFloorRepliesResponse(body []byte, floorRef domain.Ref, pageNumber int
 }
 
 func applyMainPost(detail *domain.Detail, post domain.Comment, users map[string]domain.Author) {
-	if author, ok := users[post.Author.ID]; ok {
-		post.Author = author
-	}
+	post.Author = resolveAuthor(post.Author, users)
 	detail.Body = post.Body
 	detail.Media = appendUniqueMedia(detail.Media, post.Media...)
 	if detail.Author.Name == "" {
+		if post.Author.Location == "" {
+			post.Author.Location = detail.Author.Location
+		}
 		detail.Author = post.Author
+	} else if detail.Author.Location == "" {
+		detail.Author.Location = post.Author.Location
 	}
 	if detail.PublishedAt.IsZero() {
 		detail.PublishedAt = post.PublishedAt
@@ -825,7 +855,10 @@ func decodeAuthor(encoded []byte) (domain.Author, error) {
 	if username := firstString(fields, 3); username != "" {
 		profile.URL = "https://tieba.baidu.com/home/main?un=" + url.QueryEscape(username)
 	}
-	return domain.Author{Ref: profile, ID: id, Name: name, Avatar: tiebaAvatarURL(portrait)}, nil
+	return domain.Author{
+		Ref: profile, ID: id, Name: name, Avatar: tiebaAvatarURL(portrait),
+		Location: strings.TrimSpace(firstString(fields, 127)),
+	}, nil
 }
 
 func tiebaAvatarURL(portrait string) string {
@@ -862,11 +895,25 @@ func tiebaAvatarURL(portrait string) string {
 	}).String()
 }
 
+func resolveAuthor(inline domain.Author, users map[string]domain.Author) domain.Author {
+	user, ok := users[inline.ID]
+	if !ok {
+		return inline
+	}
+	if user.Location == "" {
+		user.Location = inline.Location
+	}
+	return user
+}
+
 func decodeUsers(encoded [][]byte) map[string]domain.Author {
 	users := make(map[string]domain.Author, len(encoded))
 	for _, raw := range encoded {
 		author, err := decodeAuthor(raw)
 		if err == nil && author.ID != "" && author.ID != "0" {
+			if author.Location == "" {
+				author.Location = users[author.ID].Location
+			}
 			users[author.ID] = author
 		}
 	}

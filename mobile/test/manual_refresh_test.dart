@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/material.dart';
 import 'package:mixsocial_mobile/src/home_screen.dart';
+import 'package:mixsocial_mobile/src/detail_screen.dart';
+import 'package:mixsocial_mobile/src/login_screen.dart';
 import 'package:mixsocial_mobile/src/zhihu_source.dart';
 import 'package:mixsocial_mobile/src/app_controller.dart';
 import 'package:mixsocial_mobile/src/local_settings.dart';
@@ -105,6 +107,31 @@ FeedItem _item(SourceId source, String id) => FeedItem(
   ),
   stats: const ItemStats(),
 );
+
+class _HomeSettings extends LocalSettings {
+  _HomeSettings() : super(SharedPreferencesAsync());
+  final offsets = <SourceId>[];
+  final history = Completer<void>();
+
+  @override
+  Future<double> scrollOffsetFor(SourceId source) async {
+    offsets.add(source);
+    return 0;
+  }
+
+  @override
+  Future<void> addHistory(FeedItem item) => history.future;
+}
+
+class _HomeXhs extends _XhsSource {
+  @override
+  Future<FeedDetail> detailPage(
+    ContentRef ref, {
+    String cursor = '',
+    bool reverse = false,
+    bool onlyOriginalPoster = false,
+  }) async => FeedDetail(item: _item(ref.source, ref.id), body: '完整正文');
+}
 
 class _DelayedSave extends LocalSettings {
   _DelayedSave() : super(SharedPreferencesAsync());
@@ -485,6 +512,30 @@ void main() {
         'z2',
       ]);
       expect(controller.loading, false);
+    },
+  );
+
+  testWidgets(
+    'home restores only the active offset and opens detail before history completes',
+    (tester) async {
+      final storage = _HomeSettings();
+      final home = MixsocialController(
+        xhs: _HomeXhs(),
+        tieba: tieba,
+        settings: storage,
+      )..items = [_item(SourceId.xhs, '立即打开')];
+      addTearDown(home.dispose);
+      await tester.pumpWidget(MaterialApp(home: HomeScreen(controller: home)));
+      await tester.pumpAndSettle();
+      expect(storage.offsets, [home.source]);
+      expect(find.byType(AccountScreen, skipOffstage: false), findsNothing);
+      await tester.tap(find.text('立即打开'));
+      await tester.pumpAndSettle();
+      expect(find.byType(DetailScreen), findsOneWidget);
+      expect(find.text('完整正文', findRichText: true), findsOneWidget);
+      expect(storage.history.isCompleted, isFalse);
+      storage.history.complete();
+      await tester.pumpAndSettle();
     },
   );
 
