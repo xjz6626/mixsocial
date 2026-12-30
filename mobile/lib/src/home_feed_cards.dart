@@ -1,0 +1,505 @@
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
+
+import 'app_controller.dart';
+import 'design_system.dart';
+import 'feed_widgets.dart';
+import 'models.dart';
+import 'relationship_actions.dart';
+
+class HomeFeedCards extends StatelessWidget {
+  const HomeFeedCards({
+    super.key,
+    required this.controller,
+    required this.onOpen,
+    required this.onAuthorTap,
+    required this.onForumTap,
+    required this.onAuthorActions,
+  });
+
+  final MixsocialController controller;
+  final ValueChanged<FeedItem> onOpen;
+  final ValueChanged<Author> onAuthorTap;
+  final ValueChanged<String> onForumTap;
+  final ValueChanged<Author> onAuthorActions;
+
+  Future<void> _blockForum(BuildContext context, FeedItem item) async {
+    final forum = item.forumName;
+    if (forum.isEmpty) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext context) => AlertDialog(
+        title: Text('屏蔽 $forum吧？'),
+        content: const Text('该吧的内容将从首页、搜索和本地列表中隐藏。'),
+        actions: <Widget>[
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('屏蔽'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      await controller.setForumBlocked(forum, true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final items = controller.items;
+    final masonry = controller.layout == FeedLayout.masonry;
+    final buildCard = masonry ? MasonryFeedCard.new : ListFeedCard.new;
+    Widget itemBuilder(BuildContext context, int index) {
+      final item = items[index];
+      final canOpenAuthor =
+          controller.supportsProfile(item.ref.source) &&
+          item.author.ref.id.isNotEmpty;
+      final card = buildCard(
+        item: item,
+        density: controller.density,
+        onTap: () => onOpen(item),
+        onAuthorTap: canOpenAuthor ? () => onAuthorTap(item.author) : null,
+        onForumTap: onForumTap,
+        onBlockForum: () => _blockForum(context, item),
+        onAuthorActions: () => onAuthorActions(item.author),
+        quickActions: _LibraryActions(controller: controller, item: item),
+      );
+      if (masonry) return card;
+      return Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 820),
+          child: Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: card,
+          ),
+        ),
+      );
+    }
+
+    return SliverPadding(
+      padding: const EdgeInsets.fromLTRB(10, 2, 10, 24),
+      sliver: masonry
+          ? SliverLayoutBuilder(
+              builder: (BuildContext context, SliverConstraints constraints) =>
+                  SliverMasonryGrid.count(
+                    crossAxisCount: feedColumnCountForWidth(
+                      constraints.crossAxisExtent,
+                    ),
+                    mainAxisSpacing: 10,
+                    crossAxisSpacing: 10,
+                    childCount: items.length,
+                    itemBuilder: itemBuilder,
+                  ),
+            )
+          : SliverList.builder(
+              itemCount: items.length,
+              itemBuilder: itemBuilder,
+            ),
+    );
+  }
+}
+
+enum _LibraryAction { save, readLater }
+
+class _LibraryActions extends StatelessWidget {
+  const _LibraryActions({required this.controller, required this.item});
+
+  final MixsocialController controller;
+  final FeedItem item;
+
+  Future<void> _open(BuildContext context) async {
+    final saved = controller.isSaved(item);
+    final later = await controller.isReadLater(item);
+    if (!context.mounted) return;
+    final action = await showModalBottomSheet<_LibraryAction>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: Icon(
+                saved
+                    ? Icons.bookmark_remove_outlined
+                    : Icons.bookmark_add_outlined,
+              ),
+              title: Text(saved ? '取消本地收藏' : '本地收藏'),
+              onTap: () => Navigator.pop(context, _LibraryAction.save),
+            ),
+            ListTile(
+              leading: const Icon(Icons.schedule_outlined),
+              title: Text(later ? '移出稍后阅读' : '稍后阅读'),
+              onTap: () => Navigator.pop(context, _LibraryAction.readLater),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (action == null) return;
+    switch (action) {
+      case _LibraryAction.save:
+        await controller.setLocalSaved(item, !saved);
+      case _LibraryAction.readLater:
+        await controller.setReadLater(item, !later);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => IconButton(
+    tooltip: '收藏与稍后阅读',
+    icon: Icon(
+      item.localSaved ? Icons.bookmark : Icons.bookmark_outline,
+      size: 18,
+    ),
+    visualDensity: VisualDensity.compact,
+    onPressed: () => _open(context),
+  );
+}
+
+class MasonryFeedCard extends StatelessWidget {
+  const MasonryFeedCard({
+    super.key,
+    required this.item,
+    required this.onTap,
+    this.density = FeedDensity.standard,
+    this.onAuthorTap,
+    this.onForumTap,
+    this.onBlockForum,
+    this.onAuthorActions,
+    this.quickActions,
+  });
+
+  final FeedItem item;
+  final VoidCallback onTap;
+  final FeedDensity density;
+  final VoidCallback? onAuthorTap;
+  final ValueChanged<String>? onForumTap;
+  final VoidCallback? onBlockForum;
+  final VoidCallback? onAuthorActions;
+  final Widget? quickActions;
+
+  @override
+  Widget build(BuildContext context) {
+    final title = item.title.isNotEmpty ? item.title : item.summary;
+    return Card(
+      key: Key('masonry-${item.ref.source.id}-${item.ref.id}'),
+      child: InkWell(
+        onTap: onTap,
+        onLongPress: onAuthorActions,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            if (item.media.isNotEmpty)
+              FeedMediaPreview(item: item)
+            else
+              Padding(
+                padding: const EdgeInsets.fromLTRB(10, 10, 10, 0),
+                child: SourceBadge(source: item.ref.source),
+              ),
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                10,
+                density == FeedDensity.compact ? 7 : 9,
+                10,
+                density == FeedDensity.comfortable ? 14 : 10,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          title.isEmpty ? '无标题' : title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.titleSmall
+                              ?.copyWith(fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                      ?quickActions,
+                    ],
+                  ),
+                  if (item.forumName.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 5),
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: InkWell(
+                            onTap: onForumTap == null
+                                ? null
+                                : () => onForumTap!(item.forumName),
+                            child: Text(
+                              '${item.forumName}吧',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.labelSmall
+                                  ?.copyWith(
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.primary,
+                                  ),
+                            ),
+                          ),
+                        ),
+                        if (onBlockForum != null)
+                          SizedBox.square(
+                            dimension: 28,
+                            child: IconButton(
+                              tooltip: '屏蔽此吧',
+                              padding: EdgeInsets.zero,
+                              onPressed: onBlockForum,
+                              icon: const Icon(Icons.hide_source, size: 17),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
+                  const SizedBox(height: 9),
+                  Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: InkWell(
+                          onTap: onAuthorTap,
+                          child: Row(
+                            children: <Widget>[
+                              AuthorAvatar(author: item.author, radius: 10),
+                              const SizedBox(width: 5),
+                              Expanded(
+                                child: Text(
+                                  item.author.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context).textTheme.labelSmall,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      if (onAuthorActions != null &&
+                          hasAuthorIdentity(item.author))
+                        IconButton(
+                          tooltip: '关注与屏蔽作者',
+                          onPressed: onAuthorActions,
+                          icon: const Icon(Icons.more_horiz, size: 18),
+                        ),
+                      CompactStat(
+                        icon: Icons.favorite_border,
+                        value: item.stats.likes,
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class ListFeedCard extends StatelessWidget {
+  const ListFeedCard({
+    super.key,
+    required this.item,
+    required this.onTap,
+    this.density = FeedDensity.standard,
+    this.onAuthorTap,
+    this.onForumTap,
+    this.onBlockForum,
+    this.onAuthorActions,
+    this.quickActions,
+  });
+
+  final FeedItem item;
+  final VoidCallback onTap;
+  final FeedDensity density;
+  final VoidCallback? onAuthorTap;
+  final ValueChanged<String>? onForumTap;
+  final VoidCallback? onBlockForum;
+  final VoidCallback? onAuthorActions;
+  final Widget? quickActions;
+
+  @override
+  Widget build(BuildContext context) {
+    final title = item.title.isNotEmpty ? item.title : item.summary;
+    final hasMedia = item.media.isNotEmpty;
+    return Card(
+      key: Key('list-${item.ref.source.id}-${item.ref.id}'),
+      child: InkWell(
+        onTap: onTap,
+        onLongPress: onAuthorActions,
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            14,
+            density == FeedDensity.compact ? 8 : 12,
+            14,
+            density == FeedDensity.comfortable ? 16 : 12,
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  SourceBadge(source: item.ref.source),
+                  if (item.tags.isNotEmpty) ...<Widget>[
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: InkWell(
+                        onTap: item.forumName.isEmpty || onForumTap == null
+                            ? null
+                            : () => onForumTap!(item.forumName),
+                        child: Text(
+                          item.tags.first,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.labelMedium
+                              ?.copyWith(
+                                color: item.forumName.isEmpty
+                                    ? Theme.of(
+                                        context,
+                                      ).colorScheme.onSurfaceVariant
+                                    : Theme.of(context).colorScheme.primary,
+                              ),
+                        ),
+                      ),
+                    ),
+                  ] else
+                    const Spacer(),
+                  if (onAuthorActions != null && hasAuthorIdentity(item.author))
+                    IconButton(
+                      tooltip: '关注与屏蔽作者',
+                      onPressed: onAuthorActions,
+                      icon: const Icon(Icons.more_horiz, size: 19),
+                    ),
+                  if (item.publishedAt != null)
+                    Text(
+                      _relativeTime(item.publishedAt!),
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: Theme.of(context).colorScheme.outline,
+                      ),
+                    ),
+                  if (item.forumName.isNotEmpty && onBlockForum != null)
+                    SizedBox.square(
+                      dimension: 32,
+                      child: IconButton(
+                        tooltip: '屏蔽此吧',
+                        padding: EdgeInsets.zero,
+                        onPressed: onBlockForum,
+                        icon: const Icon(Icons.more_horiz, size: 19),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          title.isEmpty ? '无标题' : title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.titleMedium
+                              ?.copyWith(fontWeight: FontWeight.w700),
+                        ),
+                        if (item.summary.isNotEmpty &&
+                            item.summary != title) ...<Widget>[
+                          const SizedBox(height: 6),
+                          Text(
+                            item.summary,
+                            maxLines: switch (density) {
+                              FeedDensity.compact => 2,
+                              FeedDensity.standard => hasMedia ? 3 : 4,
+                              FeedDensity.comfortable => hasMedia ? 4 : 6,
+                            },
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodyMedium
+                                ?.copyWith(
+                                  color: Theme.of(
+                                    context,
+                                  ).colorScheme.onSurfaceVariant,
+                                  height: 1.35,
+                                ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  if (hasMedia) ...<Widget>[
+                    const SizedBox(width: 12),
+                    SizedBox(
+                      width: 104,
+                      height: 92,
+                      child: FeedMediaPreview(
+                        item: item,
+                        borderRadius: BorderRadius.circular(10),
+                        maxDimension: 480,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: InkWell(
+                      onTap: onAuthorTap,
+                      child: Row(
+                        children: <Widget>[
+                          AuthorAvatar(author: item.author, radius: 10),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              item.author.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.labelMedium,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  ?quickActions,
+                  CompactStat(
+                    icon: Icons.thumb_up_alt_outlined,
+                    value: item.stats.likes,
+                  ),
+                  const SizedBox(width: 12),
+                  CompactStat(
+                    icon: Icons.chat_bubble_outline,
+                    value: item.stats.comments,
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+String _relativeTime(DateTime value) {
+  final difference = DateTime.now().difference(value.toLocal());
+  if (difference.isNegative || difference.inMinutes < 1) return '刚刚';
+  if (difference.inHours < 1) return '${difference.inMinutes}分钟前';
+  if (difference.inDays < 1) return '${difference.inHours}小时前';
+  if (difference.inDays < 30) return '${difference.inDays}天前';
+  final local = value.toLocal();
+  return '${local.month}月${local.day}日';
+}

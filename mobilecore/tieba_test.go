@@ -18,8 +18,12 @@ func TestCancelRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, finish := core.begin("request-1")
-	defer finish()
+	ctxOp, err := core.requests.acquire("request-1", read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctxOp.finish()
+	ctx := ctxOp.ctx
 	core.Cancel("request-1")
 	select {
 	case <-ctx.Done():
@@ -36,10 +40,18 @@ func TestDuplicateRequestCancelsPrevious(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, finishFirst := core.begin("same")
-	defer finishFirst()
-	second, finishSecond := core.begin("same")
-	defer finishSecond()
+	firstOp, err := core.requests.acquire("same", read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer firstOp.finish()
+	first := firstOp.ctx
+	secondOp, err := core.requests.acquire("same", read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secondOp.finish()
+	second := secondOp.ctx
 	select {
 	case <-first.Done():
 	case <-time.After(time.Second):

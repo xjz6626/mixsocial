@@ -28,6 +28,7 @@ kotlin {
 }
 
 dependencies {
+    testImplementation 'junit:junit:4.13.2'
     // The host app packages the Go AAR. Keeping it compile-only here avoids
     // producing a broken nested AAR, which AGP 9 rejects explicitly.
     compileOnly files('libs/mobilecore.aar')

@@ -15,10 +15,17 @@ void main() {
   late List<MethodCall> calls;
   String stateResponse = '{"following":false}';
   setUp(() {
-    FlutterSecureStorage.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({
+      'tieba.bduss': 'old',
+      'zhihu.cookie': 'old',
+    });
     calls = [];
     stateResponse = '{"following":false}';
     messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method.endsWith('.login') ||
+          call.method.endsWith('.loginStatus')) {
+        return '{"loggedIn":true,"userId":"old"}';
+      }
       calls.add(call);
       if (call.method.endsWith('.following') ||
           call.method.endsWith('.forumFollowing')) {
@@ -34,6 +41,7 @@ void main() {
     () async {
       final tieba = await TiebaSource.create();
       final zhihu = await ZhihuSource.create();
+      await Future.wait([tieba.checkLogin(), zhihu.checkLogin()]);
       const tiebaAuthor = ProfileRef(source: SourceId.tieba, id: '42');
       const zhihuAuthor = ProfileRef(
         source: SourceId.zhihu,
@@ -72,6 +80,7 @@ void main() {
       for (final call in operations) {
         final arguments = call.arguments as Map;
         expect(arguments['requestId'], isNotEmpty);
+        expect(arguments['deadlineMillis'], isA<int>());
         if (arguments.containsKey('ref')) {
           final ref = jsonDecode(arguments['ref'] as String) as Map;
           expect(ref['source'], call.method.split('.').first);
@@ -95,6 +104,7 @@ void main() {
     () async {
       final tieba = await TiebaSource.create();
       final zhihu = await ZhihuSource.create();
+      await Future.wait([tieba.checkLogin(), zhihu.checkLogin()]);
       for (final response in ['{}', '{"following":"false"}']) {
         stateResponse = response;
         await expectLater(

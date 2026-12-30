@@ -2,15 +2,17 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 
+import 'core_request.dart';
+export 'core_request.dart';
+
 class MixsocialCore {
   MixsocialCore._();
 
   static const MethodChannel _channel = MethodChannel('mixsocial/core');
-  static int _nextRequest = 0;
   static final Map<String, Duration> _operationTimeoutBySource =
       <String, Duration>{
-        'tieba': const Duration(seconds: 47),
-        'zhihu': const Duration(seconds: 47),
+        'tieba': const Duration(seconds: 45),
+        'zhihu': const Duration(seconds: 45),
       };
 
   static Future<void> configureTieba({
@@ -21,8 +23,7 @@ class MixsocialCore {
       'forums': forums,
       'timeout': timeout,
     });
-    _operationTimeoutBySource['tieba'] =
-        _durationFromGo(timeout) + const Duration(seconds: 2);
+    _operationTimeoutBySource['tieba'] = _durationFromGo(timeout);
   }
 
   static Future<void> configureZhihu({
@@ -33,8 +34,7 @@ class MixsocialCore {
       'timeout': timeout,
       'pageSize': pageSize,
     });
-    _operationTimeoutBySource['zhihu'] =
-        _durationFromGo(timeout) + const Duration(seconds: 2);
+    _operationTimeoutBySource['zhihu'] = _durationFromGo(timeout);
   }
 
   static Future<String> browseTieba(String channel, String cursor) async {
@@ -146,6 +146,13 @@ class MixsocialCore {
         '{}';
   }
 
+  static Future<String> tiebaLoginStatus() async =>
+      (await _invoke<String>('tieba.loginStatus', const <String, Object>{})) ??
+      '{}';
+
+  static Future<void> clearWebSession(String source) =>
+      _channel.invokeMethod<void>('web.clearSession', {'source': source});
+
   static Future<void> clearTiebaCredential() async {
     await _channel.invokeMethod<void>('tieba.clearCredential');
   }
@@ -225,6 +232,14 @@ class MixsocialCore {
     await _channel.invokeMethod<void>('zhihu.clearCredential');
   }
 
+  static int _imageSequence = 0;
+
+  static String newImageRequestId() =>
+      'image-${DateTime.now().microsecondsSinceEpoch}-${_imageSequence++}';
+
+  static Future<void> cancelImageFetch(String requestId) =>
+      _channel.invokeMethod<void>('media.cancel', {'requestId': requestId});
+
   /// Downloads and normalizes an image with Android's native image stack.
   ///
   /// Some Tieba/XHS CDN responses that Android image loaders accept are not
@@ -233,16 +248,28 @@ class MixsocialCore {
   /// JPEG/PNG, so the Flutter side only has to paint known-good bytes.
   static Future<Uint8List> fetchImage(
     String url, {
+    required String source,
+    String? requestId,
     Map<String, String> headers = const <String, String>{},
     int maxDimension = 2048,
   }) async {
+    final id = requestId ?? newImageRequestId();
+    const limit = Duration(seconds: 20);
     final bytes = await _channel
         .invokeMethod<Uint8List>('media.fetchImage', <String, Object>{
+          'source': source,
+          'requestId': id,
           'url': url,
           'headers': headers,
           'maxDimension': maxDimension,
         })
-        .timeout(const Duration(seconds: 35));
+        .timeout(
+          limit,
+          onTimeout: () {
+            unawaited(cancelImageFetch(id));
+            throw TimeoutException('图片加载超时', limit);
+          },
+        );
     if (bytes == null || bytes.isEmpty) {
       throw const MixsocialCoreException('MEDIA_EMPTY', '媒体响应为空');
     }
@@ -253,26 +280,35 @@ class MixsocialCore {
     String method,
     Map<String, Object> arguments,
   ) async {
-    final requestId =
-        '${DateTime.now().microsecondsSinceEpoch}-${_nextRequest++}';
-    final values = <String, Object>{...arguments, 'requestId': requestId};
     final source = method.split('.').first;
-    final timeout =
-        _operationTimeoutBySource[source] ?? const Duration(seconds: 47);
-    try {
-      return await _channel.invokeMethod<T>(method, values).timeout(timeout);
-    } on TimeoutException {
-      if (source == 'tieba' || source == 'zhihu') {
-        unawaited(
-          _channel.invokeMethod<void>('$source.cancel', <String, Object>{
-            'requestId': requestId,
-          }),
-        );
+    final scope = CoreRequest.current;
+    final request = scope ?? CoreRequest(_operationTimeoutBySource[source]!);
+    Future<T?> send() async {
+      request.check();
+      request.onCancel = () => unawaited(
+        _channel.invokeMethod<void>('$source.cancel', {
+          'requestId': request.id,
+        }),
+      );
+      try {
+        return await _channel.invokeMethod<T>(method, {
+          ...arguments,
+          'requestId': request.id,
+          'deadlineMillis': request.deadlineMillis,
+        });
+      } on PlatformException catch (error) {
+        throw MixsocialCoreException(error.code, error.message ?? '移动核心调用失败');
+      } finally {
+        request.onCancel = null;
       }
+    }
+
+    if (scope != null) return send();
+    try {
+      return await request.run(send);
+    } on TimeoutException {
       final label = source == 'zhihu' ? '知乎' : '贴吧';
       throw MixsocialCoreException('TIMEOUT', '$label请求超时');
-    } on PlatformException catch (error) {
-      throw MixsocialCoreException(error.code, error.message ?? '移动核心调用失败');
     }
   }
 
@@ -286,17 +322,4 @@ class MixsocialCore {
       _ => Duration(seconds: amount),
     };
   }
-}
-
-class MixsocialCoreException implements Exception {
-  const MixsocialCoreException(this.code, this.message);
-
-  final String code;
-  final String message;
-
-  bool get cancelled => code == 'CANCELLED';
-  bool get timedOut => code == 'TIMEOUT';
-
-  @override
-  String toString() => message;
 }

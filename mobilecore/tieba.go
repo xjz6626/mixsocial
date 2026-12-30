@@ -4,12 +4,10 @@
 package mobilecore
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/xjz6626/mixsocial/internal/domain"
@@ -26,16 +24,9 @@ type tiebaConfig struct {
 // intentionally kept in memory: the Flutter layer stores the imported BDUSS in
 // Android Keystore / Apple Keychain and restores it after process startup.
 type Tieba struct {
-	mu       sync.RWMutex
-	provider *tieba.Provider
+	requests *requests[*tieba.Provider]
 	timeout  time.Duration
 	forums   []string
-	opMu     sync.Mutex
-	active   map[string]*activeOperation
-}
-
-type activeOperation struct {
-	cancel context.CancelFunc
 }
 
 func NewTieba(configJSON string) (*Tieba, error) {
@@ -56,14 +47,14 @@ func NewTieba(configJSON string) (*Tieba, error) {
 	core := &Tieba{
 		timeout: timeout,
 		forums:  append([]string(nil), config.Forums...),
-		active:  make(map[string]*activeOperation),
 	}
-	core.resetProvider()
+	core.requests = newRequests(timeout, core.newProvider)
 	return core, nil
 }
 
-func (t *Tieba) resetProvider() {
-	t.provider = tieba.New(tieba.Config{
+func (t *Tieba) newProvider() *tieba.Provider {
+	return tieba.New(tieba.Config{
+		FRSURL: "https://tiebac.baidu.com/c/f/frs/page?cmd=301001",
 		Client: &http.Client{Timeout: t.timeout},
 		Forums: append([]string(nil), t.forums...),
 		// BrowserPath and SessionPath stay empty on mobile. Login is owned by the
@@ -76,14 +67,16 @@ func (t *Tieba) Browse(channel, cursor string) (string, error) {
 }
 
 func (t *Tieba) BrowseWithRequest(requestID, channel, cursor string) (string, error) {
-	provider := t.snapshot()
 	parsed := source.Channel(strings.TrimSpace(channel))
 	if parsed == "" {
 		parsed = source.ChannelRecommend
 	}
-	ctx, finish := t.begin(requestID)
-	defer finish()
-	page, err := provider.Browse(ctx, parsed, cursor)
+	op, err := t.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	page, err := op.provider.Browse(op.ctx, parsed, cursor)
 	return encode(page, err)
 }
 
@@ -92,34 +85,42 @@ func (t *Tieba) Search(query, cursor string) (string, error) {
 }
 
 func (t *Tieba) SearchWithRequest(requestID, query, cursor string) (string, error) {
-	provider := t.snapshot()
-	ctx, finish := t.begin(requestID)
-	defer finish()
-	page, err := provider.Search(ctx, query, cursor)
+	op, err := t.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	page, err := op.provider.Search(op.ctx, query, cursor)
 	return encode(page, err)
 }
 
 func (t *Tieba) ForumWithRequest(requestID, forum, cursor string, sortType int) (string, error) {
-	provider := t.snapshot()
-	ctx, finish := t.begin(requestID)
-	defer finish()
-	page, err := provider.Forum(ctx, forum, cursor, sortType)
+	op, err := t.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	page, err := op.provider.Forum(op.ctx, forum, cursor, sortType)
 	return encode(page, err)
 }
 
 func (t *Tieba) SearchForumWithRequest(requestID, forum, query, cursor string) (string, error) {
-	provider := t.snapshot()
-	ctx, finish := t.begin(requestID)
-	defer finish()
-	page, err := provider.SearchForumThreads(ctx, forum, query, cursor)
+	op, err := t.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	page, err := op.provider.SearchForumThreads(op.ctx, forum, query, cursor)
 	return encode(page, err)
 }
 
 func (t *Tieba) FollowingForumsWithRequest(requestID string) (string, error) {
-	provider := t.snapshot()
-	ctx, finish := t.begin(requestID)
-	defer finish()
-	forums, err := provider.FollowingForums(ctx)
+	op, err := t.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	forums, err := op.provider.FollowingForums(op.ctx)
 	return encode(forums, err)
 }
 
@@ -128,9 +129,12 @@ func (t *Tieba) FollowWithRequest(requestID, refJSON string, value bool) error {
 	if err != nil {
 		return err
 	}
-	ctx, finish := t.begin(requestID)
-	defer finish()
-	return t.snapshot().Follow(ctx, ref, value)
+	op, err := t.requests.acquire(requestID, write)
+	if err != nil {
+		return err
+	}
+	defer op.finish()
+	return op.provider.Follow(op.ctx, ref, value)
 }
 
 func (t *Tieba) FollowingWithRequest(requestID, refJSON string) (string, error) {
@@ -138,22 +142,31 @@ func (t *Tieba) FollowingWithRequest(requestID, refJSON string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	ctx, finish := t.begin(requestID)
-	defer finish()
-	value, err := t.snapshot().Following(ctx, ref)
+	op, err := t.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	value, err := op.provider.Following(op.ctx, ref)
 	return encode(map[string]bool{"following": value}, err)
 }
 
 func (t *Tieba) FollowForumWithRequest(requestID, forum string, value bool) error {
-	ctx, finish := t.begin(requestID)
-	defer finish()
-	return t.snapshot().FollowForum(ctx, forum, value)
+	op, err := t.requests.acquire(requestID, write)
+	if err != nil {
+		return err
+	}
+	defer op.finish()
+	return op.provider.FollowForum(op.ctx, forum, value)
 }
 
 func (t *Tieba) ForumFollowingWithRequest(requestID, forum string) (string, error) {
-	ctx, finish := t.begin(requestID)
-	defer finish()
-	value, err := t.snapshot().ForumFollowing(ctx, forum)
+	op, err := t.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	value, err := op.provider.ForumFollowing(op.ctx, forum)
 	return encode(map[string]bool{"following": value}, err)
 }
 
@@ -170,9 +183,12 @@ func (t *Tieba) ProfileWithRequest(requestID, refJSON, cursor string) (string, e
 	if err := json.Unmarshal([]byte(refJSON), &ref); err != nil {
 		return "", fmt.Errorf("无效的贴吧用户引用")
 	}
-	ctx, finish := t.begin(requestID)
-	defer finish()
-	page, err := t.snapshot().Profile(ctx, ref, cursor)
+	op, err := t.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	page, err := op.provider.Profile(op.ctx, ref, cursor)
 	return encode(page, err)
 }
 
@@ -195,10 +211,12 @@ func (t *Tieba) DetailPageWithRequest(requestID, refJSON, cursor string, reverse
 	if ref.Source != domain.SourceTieba || strings.TrimSpace(ref.ID) == "" {
 		return "", fmt.Errorf("invalid Tieba ref")
 	}
-	provider := t.snapshot()
-	ctx, finish := t.begin(requestID)
-	defer finish()
-	detail, err := provider.DetailPage(ctx, ref, cursor, reverse, onlyOriginalPoster)
+	op, err := t.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	detail, err := op.provider.DetailPage(op.ctx, ref, cursor, reverse, onlyOriginalPoster)
 	return encode(detail, err)
 }
 
@@ -213,10 +231,12 @@ func (t *Tieba) FloorRepliesWithRequest(requestID, refJSON, cursor string) (stri
 	if ref.Source != domain.SourceTieba || strings.TrimSpace(ref.ID) == "" || strings.TrimSpace(ref.ParentID) == "" {
 		return "", fmt.Errorf("invalid Tieba floor ref")
 	}
-	provider := t.snapshot()
-	ctx, finish := t.begin(requestID)
-	defer finish()
-	page, err := provider.FloorReplies(ctx, ref, cursor)
+	op, err := t.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	page, err := op.provider.FloorReplies(op.ctx, ref, cursor)
 	return encode(page, err)
 }
 
@@ -225,73 +245,27 @@ func (t *Tieba) LoginWithCredential(credential string) (string, error) {
 }
 
 func (t *Tieba) LoginWithCredentialRequest(requestID, credential string) (string, error) {
-	provider := t.snapshot()
-	ctx, finish := t.begin(requestID)
-	defer finish()
-	status, err := provider.LoginWithCredential(ctx, credential)
+	return t.requests.replace(requestID, credential)
+}
+
+// LoginStatusWithRequest checks the existing session without replacing the provider.
+func (t *Tieba) LoginStatusWithRequest(requestID string) (string, error) {
+	op, err := t.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	status, err := op.provider.LoginStatus(op.ctx)
 	return encode(status, err)
 }
 
-func (t *Tieba) ClearCredential() {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.resetProvider()
+func (t *Tieba) ClearCredential() { t.requests.reset(false) }
+func (t *Tieba) Close()           { t.requests.reset(true) }
+func (t *Tieba) PrepareRequest(requestID string, deadlineMillis int64) error {
+	return t.requests.prepare(requestID, deadlineMillis)
 }
-
-// Cancel interrupts a single in-flight request. An empty request ID is used by
-// the compatibility methods above and is deliberately not registered.
-func (t *Tieba) Cancel(requestID string) {
-	if requestID == "" {
-		return
-	}
-	t.opMu.Lock()
-	operation := t.active[requestID]
-	delete(t.active, requestID)
-	t.opMu.Unlock()
-	if operation != nil {
-		operation.cancel()
-	}
-}
-
-// Close releases all request contexts when Flutter detaches the engine.
-func (t *Tieba) Close() {
-	t.opMu.Lock()
-	operations := t.active
-	t.active = make(map[string]*activeOperation)
-	t.opMu.Unlock()
-	for _, operation := range operations {
-		operation.cancel()
-	}
-}
-
-func (t *Tieba) begin(requestID string) (context.Context, func()) {
-	ctx, cancel := context.WithTimeout(context.Background(), t.timeout)
-	if requestID == "" {
-		return ctx, cancel
-	}
-	operation := &activeOperation{cancel: cancel}
-	t.opMu.Lock()
-	previous := t.active[requestID]
-	t.active[requestID] = operation
-	t.opMu.Unlock()
-	if previous != nil {
-		previous.cancel()
-	}
-	return ctx, func() {
-		cancel()
-		t.opMu.Lock()
-		if t.active[requestID] == operation {
-			delete(t.active, requestID)
-		}
-		t.opMu.Unlock()
-	}
-}
-
-func (t *Tieba) snapshot() *tieba.Provider {
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.provider
-}
+func (t *Tieba) DiscardRequest(requestID string) { t.requests.discard(requestID) }
+func (t *Tieba) Cancel(requestID string)         { t.requests.cancel(requestID) }
 
 func encode(value any, err error) (string, error) {
 	if err != nil {

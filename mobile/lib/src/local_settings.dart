@@ -33,20 +33,29 @@ class LocalSettings {
 
   bool get databaseEnabled => _database != null;
 
+  Future<void> _writeRelationship(Future<void> Function() action) {
+    final write = (_relationshipWrites ?? Future<void>.value()).then(
+      (_) => action(),
+    );
+    _relationshipWrites = write.then<void>((_) {}, onError: (Object _) {});
+    return write;
+  }
+
   Future<void> clearAccountState(SourceId source) async {
-    await (_relationshipWrites ?? Future<void>.value());
-    final following = await followingProfiles();
-    following.removeWhere((key) => key.startsWith('${source.id}:'));
-    await _preferences.setStringList(
-      'relationships.following',
-      following.toList(),
-    );
-    final confirmed = await confirmedFollowing();
-    confirmed.removeWhere((key, _) => key.startsWith('${source.id}:'));
-    await _preferences.setString(
-      'relationships.confirmed',
-      jsonEncode(confirmed),
-    );
+    await _writeRelationship(() async {
+      final following = await followingProfiles();
+      following.removeWhere((key) => key.startsWith('${source.id}:'));
+      await _preferences.setStringList(
+        'relationships.following',
+        following.toList()..sort(),
+      );
+      final confirmed = await confirmedFollowing();
+      confirmed.removeWhere((key, _) => key.startsWith('${source.id}:'));
+      await _preferences.setString(
+        'relationships.confirmed',
+        jsonEncode(confirmed),
+      );
+    });
     await _database?.clearAccountFeeds(source);
     for (final channel in FeedChannel.values) {
       await _preferences.remove(_cacheKey(source, channel));
@@ -248,33 +257,31 @@ class LocalSettings {
   Future<void> setThemePreference(AppThemePreference value) =>
       _preferences.setString('appearance.theme', value.name);
 
-  Future<void> setFollowing(ProfileRef profile, bool value) {
-    final write = (_relationshipWrites ?? Future<void>.value()).then((_) async {
-      final profiles = await followingProfiles();
-      value ? profiles.add(profile.key) : profiles.remove(profile.key);
-      final confirmed = await confirmedFollowing();
-      confirmed[profile.key] = value;
-      await _preferences.setString(
-        'relationships.confirmed',
-        jsonEncode(confirmed),
-      );
-      await _preferences.setStringList(
-        'relationships.following',
-        profiles.toList()..sort(),
-      );
-    });
-    _relationshipWrites = write.then<void>((_) {}, onError: (Object _) {});
-    return write;
-  }
+  Future<void> setFollowing(ProfileRef profile, bool value) =>
+      _writeRelationship(() async {
+        final profiles = await followingProfiles();
+        value ? profiles.add(profile.key) : profiles.remove(profile.key);
+        final confirmed = await confirmedFollowing();
+        confirmed[profile.key] = value;
+        await _preferences.setString(
+          'relationships.confirmed',
+          jsonEncode(confirmed),
+        );
+        await _preferences.setStringList(
+          'relationships.following',
+          profiles.toList()..sort(),
+        );
+      });
 
-  Future<void> mergeFollowingProfiles(Iterable<String> values) async {
-    final profiles = await followingProfiles();
-    profiles.addAll(values.where((value) => value.trim().isNotEmpty));
-    await _preferences.setStringList(
-      'relationships.following',
-      profiles.toList()..sort(),
-    );
-  }
+  Future<void> mergeFollowingProfiles(Iterable<String> values) =>
+      _writeRelationship(() async {
+        final profiles = await followingProfiles();
+        profiles.addAll(values.where((value) => value.trim().isNotEmpty));
+        await _preferences.setStringList(
+          'relationships.following',
+          profiles.toList()..sort(),
+        );
+      });
 
   Future<List<FeedItem>> historyItems() =>
       _database?.historyItems() ?? _historyRecovery.read();

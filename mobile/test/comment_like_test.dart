@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mixsocial_mobile/src/app_controller.dart';
 import 'package:mixsocial_mobile/src/detail_screen.dart';
+import 'package:mixsocial_mobile/src/detail_mutations.dart';
 import 'package:mixsocial_mobile/src/local_settings.dart';
 import 'package:mixsocial_mobile/src/models.dart';
 import 'package:mixsocial_mobile/src/tieba_source.dart';
@@ -159,6 +160,33 @@ global.document = {
 ''';
 
 void main() {
+  test(
+    'confirmed nested like survives older reads and yields to a fresh snapshot',
+    () async {
+      final likes = CommentLikes();
+      final before = likes.snapshot();
+      final response = Completer<void>();
+      final change = likes.toggle(
+        _reply,
+        send: (_) => response.future,
+        changed: () {},
+      );
+      expect(likes.pending(_reply.ref.id), isTrue);
+      await likes.toggle(
+        _reply,
+        send: (_) async => fail('duplicate mutation'),
+        changed: () {},
+      );
+      response.complete();
+      await change;
+      expect(likes.pending(_reply.ref.id), isFalse);
+      likes.reconcile([_root], before);
+      expect(likes.apply(_root).replies.single.likes, 3);
+      likes.reconcile([_root], likes.snapshot());
+      expect(likes.apply(_root).replies.single.likes, 2);
+    },
+  );
+
   test('comment model preserves known and unknown like state in copies', () {
     for (final value in <Object?>[true, false, null, 'false', 0]) {
       final comment = FeedComment.fromJson(<String, Object?>{

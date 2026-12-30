@@ -115,6 +115,42 @@ const String xhsFeedScript =
   return JSON.stringify({items, hasMore: !ended && more !== false && items.length > 0});
 })()''';
 
+const String xhsLoadMoreFeedScript = r'''(() => {
+  const cards = [...document.querySelectorAll('section.note-item, .feeds-container .note-item')];
+  const last = cards.at(-1);
+  if (last && typeof last.scrollIntoView === 'function') {
+    last.scrollIntoView({block: 'end', behavior: 'auto'});
+  }
+  const seen = new Set();
+  const scrollTarget = (el) => {
+    if (!el || seen.has(el)) return;
+    seen.add(el);
+    const maxY = Math.max(el.scrollHeight || 0, 1800);
+    el.scrollTop = maxY;
+    el.dispatchEvent(new Event('scroll', {bubbles: true}));
+  };
+  for (const selector of ['#exploreFeeds', '.feeds-container', '.feeds-page', '.main-content', '.search-layout']) {
+    const el = document.querySelector(selector);
+    if (el) {
+      scrollTarget(el);
+      for (let p = el.parentElement; p; p = p.parentElement) {
+        if (p.scrollHeight > p.clientHeight + 40) scrollTarget(p);
+      }
+    }
+  }
+  scrollTarget(document.scrollingElement);
+  scrollTarget(document.documentElement);
+  scrollTarget(document.body);
+  const totalHeight = Math.max(
+    document.documentElement ? document.documentElement.scrollHeight : 0,
+    document.body ? document.body.scrollHeight : 0,
+    3600,
+  );
+  window.scrollTo(0, totalHeight);
+  window.dispatchEvent(new Event('scroll'));
+  return true;
+})()''';
+
 String xhsDetailScript(String feedId, String xsecToken) =>
     '''(() => {
   $xhsCommentStateHelpers

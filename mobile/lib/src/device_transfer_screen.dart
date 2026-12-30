@@ -284,10 +284,10 @@ class _DeviceTransferScreenState extends State<DeviceTransferScreen>
       setState(() {
         _pending = null;
         final accounts = result.accounts.isEmpty
-            ? '没有账号凭据'
+            ? (result.warnings.isEmpty ? '没有账号凭据' : '未恢复账号')
             : '已恢复 ${result.accounts.join('、')}';
         _message =
-            '迁移完成：已处理 ${result.localItems} 条本地内容，$accounts。'
+            '已处理 ${result.localItems} 条本地内容，$accounts。'
             '${result.warnings.isEmpty ? '' : '\n${result.warnings.join('\n')}'}';
         _messageIsError = result.warnings.isNotEmpty;
       });

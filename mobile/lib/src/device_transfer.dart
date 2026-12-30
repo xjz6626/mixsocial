@@ -10,6 +10,7 @@ import 'design_system.dart';
 import 'library_backup.dart';
 import 'models.dart';
 import 'reading_state_store.dart';
+import 'xhs_account_scripts.dart';
 
 const String _transferFormat = 'mixsocial-device-transfer';
 const int _transferVersion = 3;
@@ -67,7 +68,7 @@ class DeviceTransferPayload {
   final List<Map<String, String>> xhsCookies;
 
   List<String> get accountLabels => <String>[
-    if (xhsCookies.any((cookie) => cookie['name'] == 'web_session')) '小红书',
+    if (hasXhsSession(xhsCookies)) '小红书',
     if (tiebaCredential != null) '贴吧',
     if (zhihuCredential != null) '知乎',
   ];

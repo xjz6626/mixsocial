@@ -5,6 +5,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:mixsocial_core/mixsocial_core.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
+import 'credential_session.dart';
 import 'models.dart';
 import 'content_filters.dart';
 import 'source.dart';
@@ -27,11 +28,16 @@ class TiebaSource
     Uri.parse('https://passport.baidu.com/'),
   ];
   final FlutterSecureStorage _secureStorage;
-  TiebaSessionStatus _sessionStatus = const TiebaSessionStatus(
-    TiebaSessionState.signedOut,
+  late final _session = CredentialSession(
+    source: id,
+    storage: _secureStorage,
+    key: _credentialKey,
+    login: MixsocialCore.loginTieba,
+    loginStatus: MixsocialCore.tiebaLoginStatus,
+    clear: MixsocialCore.clearTiebaCredential,
+    maxLength: 8192,
   );
-  TiebaSessionStatus get sessionStatus => _sessionStatus;
-  Future<TiebaSessionStatus>? _loginCheck;
+  TiebaSessionStatus get sessionStatus => _session.status;
   Future<void> _startup = Future<void>.value();
 
   static Future<TiebaSource> create({
@@ -43,24 +49,8 @@ class TiebaSource
     // Credential validation can take a full network round trip. Let the app
     // paint cached content first; source operations wait for this future in
     // the background before touching the native client.
-    source._startup = source._restoreStoredCredential();
+    source._startup = source._session.check();
     return source;
-  }
-
-  Future<void> _restoreStoredCredential() async {
-    try {
-      final credential = await _secureStorage.read(key: _credentialKey);
-      if (credential != null && credential.isNotEmpty) {
-        _sessionStatus = TiebaSessionStatus.fromResponse(
-          mapOf(jsonDecode(await MixsocialCore.loginTieba(credential))),
-        );
-      }
-    } catch (error) {
-      _sessionStatus = TiebaSessionStatus.fromFailure(error);
-      sourceDiagnostics.record(SourceId.tieba, '登录验证', error);
-      // Keep the credential so a transient network failure does not log the
-      // user out. The login screen can replace or explicitly clear it.
-    }
   }
 
   @override
@@ -134,7 +124,7 @@ class TiebaSource
   @override
   Future<void> follow(ProfileRef profile, bool value) async {
     _validateProfile(profile);
-    await _startup;
+    _session.requireVerified();
     await MixsocialCore.followTieba(jsonEncode(profile.toJson()), value);
   }
 
@@ -150,7 +140,7 @@ class TiebaSource
   Future<void> followForum(String forum, bool value) async {
     final name = normalizeForumName(forum);
     if (name.isEmpty) throw ArgumentError('贴吧名称不能为空');
-    await _startup;
+    _session.requireVerified();
     await MixsocialCore.followForumTieba(name, value);
   }
 
@@ -282,7 +272,7 @@ class TiebaSource
             final uri = Uri.tryParse(request.url);
             final allowed =
                 uri != null &&
-                (uri.scheme == 'https' || uri.scheme == 'http') &&
+                uri.scheme == 'https' &&
                 (uri.host == 'baidu.com' || uri.host.endsWith('.baidu.com'));
             return allowed
                 ? NavigationDecision.navigate
@@ -302,8 +292,7 @@ class TiebaSource
   }
 
   Future<void> _restoreInteractionCookies() async {
-    final credential = await _secureStorage.read(key: _credentialKey);
-    if (credential == null || credential.trim().isEmpty) return;
+    final credential = await _session.interactionCredential();
     final values = <String, String>{};
     for (final part in credential.split(';')) {
       final separator = part.indexOf('=');
@@ -336,44 +325,19 @@ class TiebaSource
     }
   }
 
-  Future<void> loginWithCredential(String credential) async {
-    await _startup;
-    final value = credential.trim();
-    if (value.isEmpty) throw ArgumentError('BDUSS 不能为空');
-    _sessionStatus = TiebaSessionStatus.fromResponse(
-      mapOf(jsonDecode(await MixsocialCore.loginTieba(value))),
-    );
-    if (!_sessionStatus.verified) throw StateError('贴吧未确认登录成功');
-    await _secureStorage.write(key: _credentialKey, value: value);
+  Future<void> loginWithCredential(
+    String credential, {
+    Future<void> Function(SourceId)? onRevoked,
+  }) async {
+    await _session.replace(credential, onRevoked: onRevoked);
   }
 
-  Future<TiebaSessionStatus> checkLogin() {
-    if (_loginCheck != null) return _loginCheck!;
-    final check = _checkLogin();
-    _loginCheck = check;
-    return check.whenComplete(() => _loginCheck = null);
-  }
+  Future<TiebaSessionStatus> checkLogin() => _session.check();
 
-  Future<TiebaSessionStatus> _checkLogin() async {
-    await _startup;
-    try {
-      final value = await _secureStorage.read(key: _credentialKey);
-      if (value == null || value.isEmpty) {
-        return _sessionStatus = const TiebaSessionStatus(
-          TiebaSessionState.signedOut,
-        );
-      }
-      _sessionStatus = TiebaSessionStatus.fromResponse(
-        mapOf(jsonDecode(await MixsocialCore.loginTieba(value))),
-      );
-    } catch (error) {
-      _sessionStatus = TiebaSessionStatus.fromFailure(error);
-      sourceDiagnostics.record(SourceId.tieba, '登录验证', error);
-    }
-    return _sessionStatus;
-  }
-
-  Future<bool> loginFromWebViewCookies() async {
+  Future<bool> loginFromWebViewCookies({
+    Future<void> Function(SourceId)? onRevoked,
+  }) async {
+    final generation = _session.generation;
     final manager = WebViewCookieManager();
     final cookieGroups = await Future.wait<List<WebViewCookie>>(
       _webCookieDomains.map((Uri domain) => manager.getCookies(domain: domain)),
@@ -381,47 +345,24 @@ class TiebaSource
     final credential = tiebaCredentialFromCookies(
       cookieGroups.expand((items) => items),
     );
-    if (credential == null) return false;
-    await loginWithCredential(credential);
+    if (credential == null || generation != _session.generation) return false;
+    await loginWithCredential(credential, onRevoked: onRevoked);
     return true;
   }
 
-  Future<bool> hasCredential() async {
-    final value = await _secureStorage.read(key: _credentialKey);
-    return value != null && value.isNotEmpty;
-  }
+  Future<bool> hasCredential() async =>
+      (await exportCredentialForTransfer()) != null;
 
-  /// Only used by the user-initiated, end-to-end encrypted device transfer.
   Future<String?> exportCredentialForTransfer() async {
-    final value = (await _secureStorage.read(key: _credentialKey))?.trim();
-    return value == null || value.isEmpty ? null : value;
+    return _session.stored();
   }
 
-  /// Persists first so a temporary network failure cannot lose the transfer.
   Future<void> importCredentialFromTransfer(String credential) async {
-    await _startup;
-    final value = credential.trim();
-    if (value.isEmpty ||
-        value.length > 8192 ||
-        value.contains(RegExp(r'[\r\n]'))) {
-      throw const FormatException('贴吧登录凭据无效');
-    }
-    await _secureStorage.write(key: _credentialKey, value: value);
-    try {
-      _sessionStatus = TiebaSessionStatus.fromResponse(
-        mapOf(jsonDecode(await MixsocialCore.loginTieba(value))),
-      );
-    } catch (error) {
-      _sessionStatus = TiebaSessionStatus.fromFailure(error);
-      sourceDiagnostics.record(SourceId.tieba, '迁移后登录验证', error);
-    }
+    await _session.replace(credential, transfer: true);
   }
 
   Future<void> logout() async {
-    await _startup;
-    await MixsocialCore.clearTiebaCredential();
-    _sessionStatus = const TiebaSessionStatus(TiebaSessionState.signedOut);
-    await _secureStorage.delete(key: _credentialKey);
+    await _session.replace(null, clearWeb: true);
   }
 }
 

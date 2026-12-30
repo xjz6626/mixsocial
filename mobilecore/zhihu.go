@@ -1,12 +1,10 @@
 package mobilecore
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/xjz6626/mixsocial/internal/domain"
@@ -23,12 +21,9 @@ type zhihuConfig struct {
 // Flutter owns durable credential storage; the provider keeps only an
 // in-memory cookie jar so credentials never enter ordinary app databases.
 type Zhihu struct {
-	mu       sync.RWMutex
-	provider *zhihu.Provider
+	requests *requests[*zhihu.Provider]
 	timeout  time.Duration
 	pageSize int
-	opMu     sync.Mutex
-	active   map[string]*activeOperation
 }
 
 func NewZhihu(configJSON string) (*Zhihu, error) {
@@ -56,14 +51,13 @@ func NewZhihu(configJSON string) (*Zhihu, error) {
 	core := &Zhihu{
 		timeout:  timeout,
 		pageSize: pageSize,
-		active:   make(map[string]*activeOperation),
 	}
-	core.resetProvider()
+	core.requests = newRequests(timeout, core.newProvider)
 	return core, nil
 }
 
-func (z *Zhihu) resetProvider() {
-	z.provider = zhihu.New(zhihu.Config{
+func (z *Zhihu) newProvider() *zhihu.Provider {
+	return zhihu.New(zhihu.Config{
 		Client:   &http.Client{Timeout: z.timeout},
 		PageSize: z.pageSize,
 	})
@@ -74,16 +68,22 @@ func (z *Zhihu) BrowseWithRequest(requestID, channel, cursor string) (string, er
 	if parsed == "" {
 		parsed = source.ChannelRecommend
 	}
-	ctx, finish := z.begin(requestID)
-	defer finish()
-	page, err := z.snapshot().Browse(ctx, parsed, cursor)
+	op, err := z.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	page, err := op.provider.Browse(op.ctx, parsed, cursor)
 	return encode(page, err)
 }
 
 func (z *Zhihu) SearchWithRequest(requestID, query, cursor string) (string, error) {
-	ctx, finish := z.begin(requestID)
-	defer finish()
-	page, err := z.snapshot().Search(ctx, query, cursor)
+	op, err := z.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	page, err := op.provider.Search(op.ctx, query, cursor)
 	return encode(page, err)
 }
 
@@ -92,9 +92,12 @@ func (z *Zhihu) DetailWithRequest(requestID, refJSON string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	ctx, finish := z.begin(requestID)
-	defer finish()
-	detail, err := z.snapshot().Content(ctx, ref)
+	op, err := z.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	detail, err := op.provider.Content(op.ctx, ref)
 	return encode(detail, err)
 }
 
@@ -103,9 +106,12 @@ func (z *Zhihu) AnswersWithRequest(requestID, refJSON, cursor string) (string, e
 	if err != nil {
 		return "", err
 	}
-	ctx, finish := z.begin(requestID)
-	defer finish()
-	page, err := z.snapshot().Answers(ctx, ref, cursor)
+	op, err := z.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	page, err := op.provider.Answers(op.ctx, ref, cursor)
 	return encode(page, err)
 }
 
@@ -114,9 +120,12 @@ func (z *Zhihu) CommentsWithRequest(requestID, refJSON, cursor string) (string, 
 	if err != nil {
 		return "", err
 	}
-	ctx, finish := z.begin(requestID)
-	defer finish()
-	page, err := z.snapshot().Comments(ctx, ref, cursor)
+	op, err := z.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	page, err := op.provider.Comments(op.ctx, ref, cursor)
 	return encode(page, err)
 }
 
@@ -125,9 +134,12 @@ func (z *Zhihu) LikeWithRequest(requestID, refJSON string, value bool) error {
 	if err != nil {
 		return err
 	}
-	ctx, finish := z.begin(requestID)
-	defer finish()
-	return z.snapshot().Like(ctx, ref, value)
+	op, err := z.requests.acquire(requestID, write)
+	if err != nil {
+		return err
+	}
+	defer op.finish()
+	return op.provider.Like(op.ctx, ref, value)
 }
 
 func (z *Zhihu) FollowWithRequest(requestID, refJSON string, value bool) error {
@@ -135,9 +147,12 @@ func (z *Zhihu) FollowWithRequest(requestID, refJSON string, value bool) error {
 	if err != nil {
 		return err
 	}
-	ctx, finish := z.begin(requestID)
-	defer finish()
-	return z.snapshot().Follow(ctx, ref, value)
+	op, err := z.requests.acquire(requestID, write)
+	if err != nil {
+		return err
+	}
+	defer op.finish()
+	return op.provider.Follow(op.ctx, ref, value)
 }
 
 func (z *Zhihu) FollowingWithRequest(requestID, refJSON string) (string, error) {
@@ -145,9 +160,12 @@ func (z *Zhihu) FollowingWithRequest(requestID, refJSON string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	ctx, finish := z.begin(requestID)
-	defer finish()
-	value, err := z.snapshot().Following(ctx, ref)
+	op, err := z.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	value, err := op.provider.Following(op.ctx, ref)
 	return encode(map[string]bool{"following": value}, err)
 }
 
@@ -156,9 +174,12 @@ func (z *Zhihu) CommentWithRequest(requestID, refJSON, body string) error {
 	if err != nil {
 		return err
 	}
-	ctx, finish := z.begin(requestID)
-	defer finish()
-	return z.snapshot().Comment(ctx, ref, body)
+	op, err := z.requests.acquire(requestID, write)
+	if err != nil {
+		return err
+	}
+	defer op.finish()
+	return op.provider.Comment(op.ctx, ref, body)
 }
 
 func (z *Zhihu) ReplyWithRequest(requestID, refJSON, commentJSON, body string) error {
@@ -170,93 +191,35 @@ func (z *Zhihu) ReplyWithRequest(requestID, refJSON, commentJSON, body string) e
 	if err != nil {
 		return fmt.Errorf("invalid Zhihu comment ref: %w", err)
 	}
-	ctx, finish := z.begin(requestID)
-	defer finish()
-	return z.snapshot().Reply(ctx, ref, comment, body)
+	op, err := z.requests.acquire(requestID, write)
+	if err != nil {
+		return err
+	}
+	defer op.finish()
+	return op.provider.Reply(op.ctx, ref, comment, body)
 }
 
 func (z *Zhihu) LoginWithCredentialRequest(requestID, credential string) (string, error) {
-	ctx, finish := z.begin(requestID)
-	defer finish()
-	status, err := z.snapshot().LoginWithCredential(ctx, credential)
-	return encode(status, err)
+	return z.requests.replace(requestID, credential)
 }
 
 func (z *Zhihu) LoginStatusWithRequest(requestID string) (string, error) {
-	ctx, finish := z.begin(requestID)
-	defer finish()
-	status, err := z.snapshot().LoginStatus(ctx)
+	op, err := z.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	status, err := op.provider.LoginStatus(op.ctx)
 	return encode(status, err)
 }
 
-func (z *Zhihu) ClearCredential() {
-	z.mu.Lock()
-	previous := z.provider
-	z.resetProvider()
-	z.mu.Unlock()
-	if previous != nil {
-		_ = previous.Close()
-	}
+func (z *Zhihu) ClearCredential() { z.requests.reset(false) }
+func (z *Zhihu) Close()           { z.requests.reset(true) }
+func (z *Zhihu) PrepareRequest(requestID string, deadlineMillis int64) error {
+	return z.requests.prepare(requestID, deadlineMillis)
 }
-
-func (z *Zhihu) Cancel(requestID string) {
-	if requestID == "" {
-		return
-	}
-	z.opMu.Lock()
-	operation := z.active[requestID]
-	delete(z.active, requestID)
-	z.opMu.Unlock()
-	if operation != nil {
-		operation.cancel()
-	}
-}
-
-func (z *Zhihu) Close() {
-	z.opMu.Lock()
-	operations := z.active
-	z.active = make(map[string]*activeOperation)
-	z.opMu.Unlock()
-	for _, operation := range operations {
-		operation.cancel()
-	}
-	z.mu.Lock()
-	provider := z.provider
-	z.provider = nil
-	z.mu.Unlock()
-	if provider != nil {
-		_ = provider.Close()
-	}
-}
-
-func (z *Zhihu) begin(requestID string) (context.Context, func()) {
-	ctx, cancel := context.WithTimeout(context.Background(), z.timeout)
-	if requestID == "" {
-		return ctx, cancel
-	}
-	operation := &activeOperation{cancel: cancel}
-	z.opMu.Lock()
-	previous := z.active[requestID]
-	z.active[requestID] = operation
-	z.opMu.Unlock()
-	if previous != nil {
-		previous.cancel()
-	}
-	return ctx, func() {
-		cancel()
-		z.opMu.Lock()
-		if z.active[requestID] == operation {
-			delete(z.active, requestID)
-		}
-		z.opMu.Unlock()
-	}
-}
-
-func (z *Zhihu) snapshot() *zhihu.Provider {
-	z.mu.RLock()
-	defer z.mu.RUnlock()
-	return z.provider
-}
+func (z *Zhihu) DiscardRequest(requestID string) { z.requests.discard(requestID) }
+func (z *Zhihu) Cancel(requestID string)         { z.requests.cancel(requestID) }
 
 func zhihuRef(value string) (domain.Ref, error) {
 	var ref domain.Ref

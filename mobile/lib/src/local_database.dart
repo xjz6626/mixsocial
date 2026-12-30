@@ -44,6 +44,7 @@ class LocalDatabase {
   final Database _database;
   final DateTime Function() _clock;
   int _lastTimestamp = 0;
+  int _feedChanges = 0;
 
   static Future<LocalDatabase> open({
     DatabaseFactory? factory,
@@ -524,28 +525,61 @@ LIMIT 200
     FeedChannel channel,
     Iterable<FeedItem> items,
   ) async {
-    final values = items.take(feedLimit).toList();
-    final now = _nowMilliseconds();
-    final expiresAt = now + feedLifetime.inMilliseconds;
+    final values = {for (final item in items.take(feedLimit)) item.key: item};
     final feedKey = _feedKey(source, channel);
-    await _database.transaction((Transaction transaction) async {
-      await transaction.delete(
+    await _database.transaction((transaction) async {
+      final now = _nowMilliseconds();
+      final previous = await transaction.query(
         'feed_entries',
+        columns: ['item_key', 'position', 'cached_at'],
         where: 'feed_key = ?',
-        whereArgs: <Object?>[feedKey],
+        whereArgs: [feedKey],
       );
-      for (var position = 0; position < values.length; position++) {
-        final item = values[position];
-        await _upsertItem(transaction, item);
-        await transaction.insert('feed_entries', <String, Object?>{
-          'feed_key': feedKey,
-          'item_key': item.key,
-          'position': position,
-          'cached_at': now,
-          'expires_at': expiresAt,
-        });
+      final positions = {
+        for (final row in previous)
+          row['item_key'] as String: row['position'] as int,
+      };
+      final removed = positions.keys
+          .where((key) => !values.containsKey(key))
+          .toList();
+      final batch = transaction.batch();
+      if (removed.isNotEmpty) {
+        batch.rawDelete(
+          'DELETE FROM feed_entries WHERE feed_key = ? AND item_key IN (${_slots(removed.length)})',
+          [feedKey, ...removed],
+        );
       }
-      await _deleteOrphanItems(transaction);
+      await _queueItems(transaction, batch, values, now);
+      var position = 0;
+      for (final key in values.keys) {
+        if (positions[key] != position) {
+          batch.insert('feed_entries', {
+            'feed_key': feedKey,
+            'item_key': key,
+            'position': position,
+            'cached_at': now,
+            'expires_at': now + feedLifetime.inMilliseconds,
+          }, conflictAlgorithm: ConflictAlgorithm.replace);
+        }
+        position++;
+      }
+      // Coalesce TTL extensions during frequent refreshes of the same feed.
+      final cutoff = now - const Duration(hours: 1).inMilliseconds;
+      if (previous.any((row) => (row['cached_at'] as int) <= cutoff)) {
+        batch.update(
+          'feed_entries',
+          {'cached_at': now, 'expires_at': now + feedLifetime.inMilliseconds},
+          where: 'feed_key = ? AND cached_at <= ?',
+          whereArgs: [feedKey, cutoff],
+        );
+      }
+      if (batch.length > 0) await batch.commit(noResult: true);
+      // Startup and explicit cleanup also collect orphans. Bound growth during
+      // long sessions without scanning the entire library for every page.
+      if (removed.isNotEmpty && ++_feedChanges >= 32) {
+        await _deleteOrphanItems(transaction);
+        _feedChanges = 0;
+      }
     });
   }
 
@@ -648,26 +682,85 @@ LIMIT ?
     return values;
   }
 
+  String _slots(int length) => List.filled(length, '?').join(',');
+
   Future<void> _upsertItem(DatabaseExecutor executor, FeedItem item) async {
-    final values = <String, Object?>{
-      'source': item.ref.source.id,
-      'payload': jsonEncode(item.toJson()),
-      'updated_at': _nowMilliseconds(),
-    };
-    final updated = await executor.update(
-      'content_items',
-      values,
-      where: 'item_key = ?',
-      whereArgs: <Object?>[item.key],
-    );
-    if (updated == 0) {
-      await executor.insert('content_items', <String, Object?>{
-        'item_key': item.key,
-        ...values,
-      });
-    }
-    await _updateSearchIndex(executor, item);
+    final batch = executor.batch();
+    await _queueItems(executor, batch, {item.key: item}, _nowMilliseconds());
+    if (batch.length > 0) await batch.commit(noResult: true);
   }
+
+  // All callers operate inside a transaction. The feed limit bounds the IN
+  // list and lets us fetch payloads and custom tags in two queries per page.
+  Future<void> _queueItems(
+    DatabaseExecutor executor,
+    Batch batch,
+    Map<String, FeedItem> items,
+    int now,
+  ) async {
+    if (items.isEmpty) return;
+    final existing = await executor.query(
+      'content_items',
+      columns: ['item_key', 'payload'],
+      where: 'item_key IN (${_slots(items.length)})',
+      whereArgs: items.keys.toList(),
+    );
+    final previous = {
+      for (final row in existing) row['item_key']: row['payload'],
+    };
+    final changed = <String, String>{};
+    for (final item in items.values) {
+      final payload = jsonEncode(item.toJson());
+      if (previous[item.key] != payload) changed[item.key] = payload;
+    }
+    if (changed.isEmpty) return;
+    final tags = <String, List<String>>{};
+    final updated = changed.keys.where(previous.containsKey).toList();
+    if (updated.isNotEmpty) {
+      final where = 'item_key IN (${_slots(updated.length)})';
+      final rows = await executor.query(
+        'item_tags',
+        columns: ['item_key', 'tag'],
+        where: where,
+        whereArgs: updated,
+      );
+      for (final row in rows) {
+        (tags[row['item_key'] as String] ??= []).add(row['tag'] as String);
+      }
+      batch.delete('content_search', where: where, whereArgs: updated);
+    }
+    for (final entry in changed.entries) {
+      final item = items[entry.key]!;
+      final values = {
+        'source': item.ref.source.id,
+        'payload': entry.value,
+        'updated_at': now,
+      };
+      if (previous.containsKey(item.key)) {
+        batch.update(
+          'content_items',
+          values,
+          where: 'item_key = ?',
+          whereArgs: [item.key],
+        );
+      } else {
+        batch.insert('content_items', {'item_key': item.key, ...values});
+      }
+      batch.insert(
+        'content_search',
+        _searchRow(item, tags[item.key] ?? const []),
+      );
+    }
+  }
+
+  Map<String, Object?> _searchRow(FeedItem item, Iterable<String> customTags) =>
+      {
+        'item_key': item.key,
+        'title': item.title,
+        'summary': item.summary,
+        'author': item.author.name,
+        'tags': [...item.tags, ...customTags].join(' '),
+      };
 
   Future<void> _updateSearchIndex(
     DatabaseExecutor executor,
@@ -684,16 +777,10 @@ LIMIT ?
       where: 'item_key = ?',
       whereArgs: <Object?>[item.key],
     );
-    await executor.insert('content_search', <String, Object?>{
-      'item_key': item.key,
-      'title': item.title,
-      'summary': item.summary,
-      'author': item.author.name,
-      'tags': <String>[
-        ...item.tags,
-        ...customTags.map((row) => row['tag']! as String),
-      ].join(' '),
-    });
+    await executor.insert(
+      'content_search',
+      _searchRow(item, customTags.map((row) => row['tag'] as String)),
+    );
   }
 
   Future<void> _trimLibrary(

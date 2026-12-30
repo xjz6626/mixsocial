@@ -146,7 +146,15 @@ class SourceDiagnostics extends ChangeNotifier {
   List<DiagnosticEvent> get events => List.unmodifiable(_events.reversed);
 
   void record(SourceId source, String operation, Object error) {
-    const allowed = <String>{'登录验证', '作者主页', '读取内容', '官方网页', '接口探测'};
+    const allowed = <String>{
+      '登录验证',
+      '作者主页',
+      '读取内容',
+      '官方网页',
+      '接口探测',
+      '迁移后登录验证',
+      '缓存写入',
+    };
     _events.add(
       DiagnosticEvent(
         source: source,
@@ -174,6 +182,7 @@ final sourceDiagnostics = SourceDiagnostics();
 
 enum TiebaSessionState {
   signedOut,
+  unverified,
   saved,
   verified,
   expired,
@@ -197,6 +206,7 @@ class TiebaSessionStatus {
   bool get verified => state == TiebaSessionState.verified;
   String get label => switch (state) {
     TiebaSessionState.signedOut => '尚未保存登录凭据',
+    TiebaSessionState.unverified => '登录凭据未经验证，请重新登录',
     TiebaSessionState.saved => '已保存凭据，登录状态待验证',
     TiebaSessionState.verified => '登录已验证',
     TiebaSessionState.expired => '登录失效，请重新登录',

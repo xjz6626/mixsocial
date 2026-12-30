@@ -1,5 +1,11 @@
 import 'xhs_comment_scripts.dart';
 
+bool hasXhsSession(Iterable<Map<String, String>> cookies) => cookies.any(
+  (cookie) =>
+      cookie['name'] == 'web_session' &&
+      (cookie['value'] ?? '').trim().isNotEmpty,
+);
+
 // Read the signed-in account, never userPageData (the profile being viewed).
 // No cookies, signatures or account identifiers are sent outside the WebView.
 const xhsCurrentProfileScript =

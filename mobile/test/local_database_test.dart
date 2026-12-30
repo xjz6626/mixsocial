@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mixsocial_mobile/src/local_database.dart';
@@ -69,6 +70,62 @@ void main() {
   });
 
   tearDown(() => database.close());
+
+  test(
+    'unchanged cache causes zero SQLite changes and changed content keeps tags',
+    () async {
+      final dir = await Directory('build').createTemp('feed-cache-');
+      addTearDown(() => dir.delete(recursive: true));
+      final path = '${dir.path}/cache.db';
+      final cache = await LocalDatabase.open(
+        factory: databaseFactoryFfi,
+        databasePath: path,
+        clock: () => now,
+      );
+      addTearDown(cache.close);
+      final sql = await databaseFactoryFfi.openDatabase(path);
+      Future<int> changes() async =>
+          (await sql.rawQuery('SELECT total_changes() AS n')).single['n']
+              as int;
+      final first = _item(1).copyWith(title: 'before');
+      final second = _item(2);
+      Future<void> save(List<FeedItem> items) =>
+          cache.saveFeedCache(SourceId.all, FeedChannel.hot, items);
+      await cache.setTags(first, ['pinned']);
+      await save([first, second]);
+      final before = await changes();
+      expect(before, greaterThan(0));
+      await save([first, second]);
+      expect(await changes(), before);
+      final unchanged = await sql.rawQuery(
+        'SELECT updated_at FROM content_items WHERE item_key = ?',
+        [second.key],
+      );
+      await save([second, first.copyWith(title: 'after')]);
+      expect(await changes(), greaterThan(before));
+      expect(
+        await sql.rawQuery(
+          'SELECT updated_at FROM content_items WHERE item_key = ?',
+          [second.key],
+        ),
+        unchanged,
+      );
+      expect((await cache.searchLibrary('after')).single.key, first.key);
+      expect(await cache.searchLibrary('before'), isEmpty);
+      expect((await cache.searchLibrary('pinned')).single.key, first.key);
+      expect(
+        (await cache.feedCache(
+          SourceId.all,
+          FeedChannel.hot,
+        )).map((e) => e.key),
+        [second.key, first.key],
+      );
+      await save([first]);
+      expect(await sql.query('content_items'), hasLength(2));
+      await cache.cleanup();
+      expect(await sql.query('content_items'), hasLength(1));
+    },
+  );
 
   test('SQLite history is ordered, deduplicated and bounded', () async {
     for (var index = 0; index < 105; index++) {

@@ -3,32 +3,24 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
-import 'package:video_player/video_player.dart';
-import 'package:mixsocial_core/mixsocial_core.dart';
-import 'package:webview_flutter/webview_flutter.dart';
 
 import 'app_controller.dart';
 import 'comment_composer.dart';
 import 'comment_drafts.dart';
 import 'design_system.dart';
-import 'detail_content_tools.dart';
-import 'feed_widgets.dart';
+import 'detail_action_bar.dart';
+import 'detail_comments.dart';
+import 'detail_media_gallery.dart';
+import 'detail_mutations.dart';
 import 'forum_screen.dart';
-import 'media_preview_screen.dart';
 import 'models.dart';
 import 'relationship_actions.dart';
-import 'media_tools.dart';
-import 'network_media.dart';
 import 'profile_screen.dart';
 import 'reading_preferences.dart';
 import 'reading_state_store.dart';
-import 'social_text.dart';
 import 'source_diagnostics.dart';
-import 'structured_body.dart';
-import 'offline_store.dart';
-import 'offline_screen.dart';
 
-export 'media_preview_screen.dart';
+export 'detail_media_gallery.dart' show MediaPreviewScreen;
 
 class DetailScreen extends StatefulWidget {
   const DetailScreen({
@@ -55,11 +47,6 @@ class _DetailScreenState extends State<DetailScreen> {
     localSaved: widget.controller.isSaved(widget.initialItem),
   );
   FeedDetail? _detail;
-  List<FeedItem> _answers = [];
-  String _answersCursor = '';
-  bool _answersMore = false;
-  bool _answersLoading = false;
-  Object? _answersError;
   final ScrollController _scrollController = ScrollController();
   late final ReadingStateStore _readingStore =
       widget.readingStore ?? ReadingStateStore();
@@ -77,8 +64,7 @@ class _DetailScreenState extends State<DetailScreen> {
   int _currentPage = 1;
   int _totalPages = 0;
   List<FeedComment> _comments = const <FeedComment>[];
-  final Map<String, FeedComment> _commentLikeUpdates = <String, FeedComment>{};
-  final Set<String> _pendingCommentLikes = <String>{};
+  final _likes = CommentLikes();
   Object? _error;
   Object? _paginationError;
   bool _loading = true;
@@ -89,195 +75,12 @@ class _DetailScreenState extends State<DetailScreen> {
   bool _hasMore = false;
   String _nextCursor = '';
   int _requestGeneration = 0;
-  bool? _readLater;
-  bool _readLaterWorking = true;
   late bool _following = widget.controller.isFollowing(
     _item.author.ref,
     fallback: _item.author.following,
   );
 
   ReadingState? _previousReading;
-  final Map<String, List<FeedComment>> _inlineReplies = {};
-  final Set<String> _expandedReplies = {};
-  final Set<String> _loadingReplies = {};
-  final Set<String> _longReplies = {};
-  bool _offlineCancelled = false;
-  bool _offlineSaving = false;
-
-  Future<void> _downloadOffline() async {
-    final detail = _detail;
-    if (detail == null || _offlineSaving) return;
-    final seen = <String>{};
-    final images = [
-      ...detail.item.media.where((media) => media.kind == 'image'),
-      ...parseReadingBlocks(
-        detail.contentHtml,
-      ).where((block) => block.media != null).map((block) => block.media!),
-    ].where((media) => seen.add(media.fullImageUrl)).toList();
-    final selected = <int>{};
-    final proceed = await showDialog<bool>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, update) => AlertDialog(
-          title: const Text('下载离线正文与图片'),
-          content: SizedBox(
-            width: double.maxFinite,
-            child: ListView(
-              shrinkWrap: true,
-              children: [
-                const Text('正文始终保存，可额外选择最多 6 张图片。评论、视频不下载；已有副本仅在全部下载成功后替换。'),
-                for (var index = 0; index < images.length; index++)
-                  CheckboxListTile(
-                    title: Text('图片 ${index + 1}'),
-                    subtitle: Text(
-                      '${images[index].width} × ${images[index].height}',
-                    ),
-                    value: selected.contains(index),
-                    onChanged: (value) => update(() {
-                      if (value! && selected.length < 6) {
-                        selected.add(index);
-                      } else {
-                        selected.remove(index);
-                      }
-                    }),
-                  ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('下载'),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (proceed != true || !mounted) return;
-    setState(() {
-      _offlineSaving = true;
-      _offlineCancelled = false;
-    });
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        duration: const Duration(minutes: 5),
-        content: Text('正在下载正文和 ${selected.length} 张图片…'),
-        action: SnackBarAction(
-          label: '取消',
-          onPressed: () => _offlineCancelled = true,
-        ),
-      ),
-    );
-    try {
-      final downloaded = <String, Uint8List>{};
-      for (final index in selected) {
-        if (!mounted || _offlineCancelled) return;
-        final media = images[index];
-        Uint8List? bytes;
-        for (final url
-            in mediaImageCandidates(
-                  media,
-                  detail.item.ref.source,
-                  MediaImageQuality.detail,
-                )
-                .where(
-                  (url) => isSupportedDownloadUrl(url, detail.item.ref.source),
-                )
-                .take(3)) {
-          try {
-            bytes = await MixsocialCore.fetchImage(
-              url,
-              headers: mediaRequestHeaders(detail.item.ref.source),
-              maxDimension: 2560,
-            );
-            break;
-          } catch (_) {
-            continue;
-          }
-        }
-        if (bytes == null) {
-          throw const FormatException('有图片下载失败，原有离线副本保留，请稍后重试');
-        }
-        downloaded[media.fullImageUrl] = bytes;
-      }
-      if (!mounted || _offlineCancelled) return;
-      await OfflineStore().save(detail, downloaded);
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(
-            SnackBar(
-              content: const Text('已保存离线副本'),
-              action: SnackBarAction(
-                label: '打开',
-                onPressed: () => Navigator.push<void>(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) =>
-                        OfflineLibraryScreen(controller: widget.controller),
-                  ),
-                ),
-              ),
-            ),
-          );
-      }
-    } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).hideCurrentSnackBar();
-        _showMessage(safeLocalMessage(error), error: true);
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _offlineSaving = false);
-        if (_offlineCancelled) {
-          ScaffoldMessenger.of(context).hideCurrentSnackBar();
-          _showMessage('已取消下载，原有副本保留');
-        }
-      }
-    }
-  }
-
-  Future<void> _toggleInlineReplies(FeedComment comment) async {
-    final id = comment.ref.id;
-    if (_loadingReplies.contains(id)) return;
-    if (_expandedReplies.remove(id)) {
-      setState(() {});
-      return;
-    }
-    if (_inlineReplies.containsKey(id)) {
-      setState(() => _expandedReplies.add(id));
-      return;
-    }
-    final generation = _requestGeneration;
-    setState(() => _loadingReplies.add(id));
-    try {
-      final page = await widget.controller.floorReplies(comment.ref);
-      if (!mounted || generation != _requestGeneration) return;
-      if (page.hasMore || page.comments.length > 5) {
-        _longReplies.add(id);
-        _openFloorReplies(comment);
-        return;
-      }
-      setState(() {
-        _inlineReplies[id] = widget.controller.prepareComments(page.comments);
-        _expandedReplies.add(id);
-      });
-    } catch (error) {
-      if (mounted) {
-        _showMessage(
-          '楼中楼加载失败，可再次点按重试：${safeSourceMessage(error)}',
-          error: true,
-        );
-      }
-    } finally {
-      _loadingReplies.remove(id);
-      if (mounted) setState(() {});
-    }
-  }
 
   Future<void> _continueThread() async {
     final previous = _previousReading;
@@ -293,7 +96,7 @@ class _DetailScreenState extends State<DetailScreen> {
     }
     if (!mounted) return;
     if (next == null) {
-      _showMessage('当前页未找到更高楼层，可继续加载或跳转页码');
+      showDetailMessage(context, '当前页未找到更高楼层，可继续加载或跳转页码');
       return;
     }
     await _restorePosition(
@@ -316,10 +119,6 @@ class _DetailScreenState extends State<DetailScreen> {
   bool get _canReply =>
       _item.ref.source == SourceId.tieba ||
       widget.controller.supports(_item.ref.source, SourceCapability.reply);
-  bool get _canLikeComment => widget.controller.supports(
-    _item.ref.source,
-    SourceCapability.commentLike,
-  );
   bool get _canFollow =>
       hasAuthorIdentity(_item.author) &&
       widget.controller.supports(_item.ref.source, SourceCapability.follow);
@@ -331,19 +130,11 @@ class _DetailScreenState extends State<DetailScreen> {
     _scrollController.addListener(_loadMoreNearEnd);
     _scrollController.addListener(_scheduleReadingSave);
     unawaited(_restoreReadingAndLoad());
-    unawaited(_loadReadLater());
   }
 
   @override
   void dispose() {
     widget.controller.removeListener(_syncFollowing);
-    if (!_restoringPosition && _detail != null) {
-      unawaited(
-        _readingStore
-            .save(_item.key, _captureReadingPosition())
-            .catchError((Object _) {}),
-      );
-    }
     _scrollController.dispose();
     super.dispose();
   }
@@ -372,6 +163,7 @@ class _DetailScreenState extends State<DetailScreen> {
     ReadingState? previous;
     try {
       previous = await _readingStore.get(_item.key);
+      if (!mounted) return;
       _previousReading = previous;
       final preferences = await _preferencesStore.read();
       if (!mounted) return;
@@ -384,8 +176,8 @@ class _DetailScreenState extends State<DetailScreen> {
           _pageCursor = '${previous!.page}';
         }
       });
-    } catch (_) {
-      // Reading preferences must never prevent opening a remote thread.
+    } catch (error) {
+      sourceDiagnostics.record(_item.ref.source, '读取阅读设置', error);
     }
     if (!mounted) return;
     await _load();
@@ -430,7 +222,7 @@ class _DetailScreenState extends State<DetailScreen> {
       return;
     }
     if (!_comments.any((comment) => comment.ref.id == previous.anchorId)) {
-      _showMessage('原阅读回复暂未找到，已打开第 $_currentPage 页；可继续加载查找。');
+      showDetailMessage(context, '原阅读回复暂未找到，已打开第 $_currentPage 页；可继续加载查找。');
       return;
     }
     // Sliver children are lazy. Walk viewport-sized chunks until the saved
@@ -448,7 +240,7 @@ class _DetailScreenState extends State<DetailScreen> {
             _scrollController.position.maxScrollExtent,
           ),
         );
-        _showMessage('已恢复上次阅读位置');
+        showDetailMessage(context, '已恢复上次阅读位置');
         return;
       }
       final position = _scrollController.position;
@@ -465,7 +257,7 @@ class _DetailScreenState extends State<DetailScreen> {
         return;
       }
     }
-    _showMessage('已打开上次阅读页；回复布局有变化，请继续定位。');
+    showDetailMessage(context, '已打开上次阅读页；回复布局有变化，请继续定位。');
   }
 
   ReadingState _captureReadingPosition() {
@@ -502,18 +294,30 @@ class _DetailScreenState extends State<DetailScreen> {
     );
   }
 
-  void _scheduleReadingSave() {
+  bool _onScrollEnd(ScrollEndNotification notification) {
+    if (notification.depth == 0) _scheduleReadingSave(force: true);
+    return false;
+  }
+
+  void _scheduleReadingSave({bool force = false}) {
     if (_restoringPosition || _loading || _detail == null) return;
     final now = DateTime.now();
-    if (_lastReadingSave != null &&
+    if (!force && _lastReadingSave != null &&
         now.difference(_lastReadingSave!).inMilliseconds < 700) {
       return;
     }
     _lastReadingSave = now;
+    _savePosition();
+  }
+
+  void _savePosition() {
+    final source = _item.ref.source;
     unawaited(
       _readingStore
           .save(_item.key, _captureReadingPosition())
-          .catchError((Object _) {}),
+          .catchError(
+            (Object error) => sourceDiagnostics.record(source, '保存阅读位置', error),
+          ),
     );
   }
 
@@ -522,74 +326,22 @@ class _DetailScreenState extends State<DetailScreen> {
       await _readingStore.setCompleted(_item.key, !_completed);
       if (!mounted) return;
       setState(() => _completed = !_completed);
-      _showMessage(_completed ? '已标记已读，稍后阅读列表保留记录' : '已标记未读');
+      showDetailMessage(context, _completed ? '已标记已读，稍后阅读列表保留记录' : '已标记未读');
     } catch (error) {
       if (mounted) {
-        _showMessage('更新阅读状态失败：${safeLocalMessage(error)}', error: true);
+        showDetailMessage(
+          context,
+          '更新阅读状态失败：${safeLocalMessage(error)}',
+          error: true,
+        );
       }
     }
   }
 
   Future<void> _showReadingPreferences() async {
-    var draft = _readingPreferences;
-    final result = await showModalBottomSheet<ReadingPreferences>(
-      context: context,
-      isScrollControlled: true,
-      builder: (context) => StatefulBuilder(
-        builder: (context, update) => SafeArea(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Text('阅读设置', style: Theme.of(context).textTheme.titleLarge),
-                Text('字号 ${draft.fontSize.round()}'),
-                Slider(
-                  key: const Key('reading-font-size'),
-                  value: draft.fontSize,
-                  min: 12,
-                  max: 26,
-                  divisions: 14,
-                  onChanged: (value) =>
-                      update(() => draft = draft.copyWith(fontSize: value)),
-                ),
-                Text('行距 ${draft.lineHeight.toStringAsFixed(1)}'),
-                Slider(
-                  key: const Key('reading-line-height'),
-                  value: draft.lineHeight,
-                  min: 1.2,
-                  max: 2.2,
-                  divisions: 10,
-                  onChanged: (value) =>
-                      update(() => draft = draft.copyWith(lineHeight: value)),
-                ),
-                Text(
-                  '这是正文和评论的阅读预览。\n设置对贴吧、小红书和知乎共用。',
-                  style: TextStyle(
-                    fontSize: draft.fontSize,
-                    height: draft.lineHeight,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Row(
-                  children: <Widget>[
-                    TextButton(
-                      onPressed: () =>
-                          update(() => draft = const ReadingPreferences()),
-                      child: const Text('恢复默认'),
-                    ),
-                    const Spacer(),
-                    FilledButton(
-                      onPressed: () => Navigator.pop(context, draft),
-                      child: const Text('应用'),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
+    final result = await showDetailReadingPreferences(
+      context,
+      _readingPreferences,
     );
     if (result == null || !mounted) return;
     try {
@@ -597,52 +349,17 @@ class _DetailScreenState extends State<DetailScreen> {
       if (mounted) setState(() => _readingPreferences = result);
     } catch (error) {
       if (mounted) {
-        _showMessage('保存阅读设置失败：${safeLocalMessage(error)}', error: true);
+        showDetailMessage(
+          context,
+          '保存阅读设置失败：${safeLocalMessage(error)}',
+          error: true,
+        );
       }
     }
   }
 
   Future<void> _choosePage() async {
-    var input = '$_currentPage';
-    final maxPage = _totalPages > 0 ? _totalPages : 100000;
-    String? error;
-    final page = await showDialog<int>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, update) => AlertDialog(
-          title: const Text('跳转页码'),
-          content: TextFormField(
-            key: const Key('thread-page-input'),
-            initialValue: input,
-            onChanged: (value) => input = value,
-            keyboardType: TextInputType.number,
-            decoration: InputDecoration(
-              labelText: _totalPages > 0
-                  ? '第 1～$_totalPages 页'
-                  : '总页数未知（最多 100000 页）',
-              errorText: error,
-            ),
-          ),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () {
-                final value = int.tryParse(input);
-                if (value == null || value < 1 || value > maxPage) {
-                  update(() => error = '请输入 1～$maxPage 的整数');
-                  return;
-                }
-                Navigator.pop(context, value);
-              },
-              child: const Text('跳转'),
-            ),
-          ],
-        ),
-      ),
-    );
+    final page = await showThreadPageDialog(context, _currentPage, _totalPages);
     if (page == null || !mounted) return;
     final previousCursor = _pageCursor;
     _pageCursor = page == 1 ? '' : '$page';
@@ -656,20 +373,10 @@ class _DetailScreenState extends State<DetailScreen> {
     _scheduleReadingSave();
   }
 
-  Future<void> _shareContent() async {
-    final link = contentLink(_item.ref);
-    if (link == null) return;
-    try {
-      await MediaTools.shareText(link, title: _item.title);
-    } catch (error) {
-      if (mounted) _showMessage('分享失败：${safeLocalMessage(error)}', error: true);
-    }
-  }
-
   Future<void> _load() async {
     if (!mounted) return;
     final generation = ++_requestGeneration;
-    final likeSnapshot = Map<String, FeedComment>.of(_commentLikeUpdates);
+    final likeSnapshot = _likes.snapshot();
     setState(() {
       _loading = true;
       _loadingMore = false;
@@ -685,15 +392,7 @@ class _DetailScreenState extends State<DetailScreen> {
       );
       if (!mounted || generation != _requestGeneration) return;
       setState(() {
-        _inlineReplies.clear();
-        _expandedReplies.clear();
-        _longReplies.clear();
         _detail = detail;
-        _answers = detail.answers;
-        _answersCursor = detail.answersNextCursor;
-        _answersMore = detail.answersHasMore;
-        _answersLoading = false;
-        _answersError = null;
         _item = _resolvedItem(detail.item);
         _comments = widget.controller.prepareComments(detail.comments);
         _currentPage = detail.currentPage > 1
@@ -704,7 +403,7 @@ class _DetailScreenState extends State<DetailScreen> {
         for (final comment in _comments) {
           _commentPages[comment.ref.id] = _currentPage;
         }
-        _reconcileCommentLikes(_comments, _commentLikeUpdates, likeSnapshot);
+        _likes.reconcile(_comments, likeSnapshot);
         _hasMore =
             detail.commentsPending ||
             (detail.hasMore && detail.nextCursor.isNotEmpty);
@@ -795,21 +494,6 @@ class _DetailScreenState extends State<DetailScreen> {
     }
   }
 
-  Future<void> _loadReadLater() async {
-    if (!mounted) return;
-    setState(() => _readLaterWorking = true);
-    try {
-      final value = await widget.controller.isReadLater(_item);
-      if (mounted) setState(() => _readLater = value);
-    } catch (error) {
-      if (mounted) {
-        _showMessage('读取稍后阅读状态失败：${safeLocalMessage(error)}', error: true);
-      }
-    } finally {
-      if (mounted) setState(() => _readLaterWorking = false);
-    }
-  }
-
   void _openAnswer(FeedItem item) {
     Navigator.push<void>(
       context,
@@ -818,77 +502,6 @@ class _DetailScreenState extends State<DetailScreen> {
             DetailScreen(controller: widget.controller, initialItem: item),
       ),
     );
-  }
-
-  Future<void> _loadAnswers() async {
-    if (_answersLoading || !_answersMore) return;
-    final generation = _requestGeneration;
-    final cursor = _answersCursor;
-    setState(() {
-      _answersLoading = true;
-      _answersError = null;
-    });
-    try {
-      final page = await widget.controller.zhihu.answers(
-        _item.ref,
-        cursor: cursor,
-      );
-      if (!mounted || generation != _requestGeneration) return;
-      final seen = _answers.map((item) => item.key).toSet();
-      setState(() {
-        _answers.addAll(page.items.where((item) => seen.add(item.key)));
-        _answersMore = page.hasMore;
-        if (page.hasMore &&
-            (page.nextCursor.isEmpty || page.nextCursor == cursor)) {
-          _answersError = StateError('回答分页暂未前进，请重试');
-        } else {
-          _answersCursor = page.nextCursor;
-        }
-      });
-    } catch (error) {
-      if (mounted && generation == _requestGeneration) {
-        setState(() => _answersError = error);
-      }
-    } finally {
-      if (mounted && generation == _requestGeneration) {
-        setState(() => _answersLoading = false);
-      }
-    }
-  }
-
-  Future<void> _toggleReadLater() async {
-    if (!mounted || _readLaterWorking) return;
-    final current = _readLater;
-    if (current == null) {
-      await _loadReadLater();
-      return;
-    }
-    setState(() => _readLaterWorking = true);
-    try {
-      await widget.controller.setReadLater(_item, !current);
-      if (!mounted) return;
-      setState(() => _readLater = !current);
-      _showMessage(current ? '已移出稍后阅读' : '已加入稍后阅读，可在“我的”中查看');
-    } catch (error) {
-      if (mounted) {
-        _showMessage('更新稍后阅读失败：${safeLocalMessage(error)}', error: true);
-      }
-    } finally {
-      if (mounted) setState(() => _readLaterWorking = false);
-    }
-  }
-
-  Future<void> _copyContent({required bool link}) async {
-    final value = link
-        ? contentLink(_item.ref)
-        : contentText(_item, body: _detail?.body);
-    if (value == null || value.isEmpty) return;
-    try {
-      await Clipboard.setData(ClipboardData(text: value));
-      if (mounted) _showMessage(link ? '帖子链接已复制' : '正文已复制');
-    } catch (error) {
-      if (mounted) _showMessage('复制失败：${safeLocalMessage(error)}', error: true);
-    }
   }
 
   FeedItem _resolvedItem(FeedItem loaded) {
@@ -919,14 +532,7 @@ class _DetailScreenState extends State<DetailScreen> {
     await _runAction(() async {
       await widget.controller.like(_item.ref, value);
       if (!mounted) return;
-      setState(() {
-        _item = _item.copyWith(
-          liked: value,
-          stats: _item.stats.copyWith(
-            likes: _changedCount(_item.stats.likes, _item.liked, value),
-          ),
-        );
-      });
+      setState(() => _item = _item.withLike(value));
     }, success: value ? '已点赞' : '已取消点赞');
   }
 
@@ -939,18 +545,14 @@ class _DetailScreenState extends State<DetailScreen> {
       () async {
         final warning = await widget.controller.favorite(_item, value);
         if (!mounted) return;
-        setState(() {
-          _item = _item.copyWith(
-            favorited: platform ? value : _item.favorited,
-            localSaved: widget.controller.isSaved(_item),
-            stats: _item.stats.copyWith(
-              favorites: platform
-                  ? _changedCount(_item.stats.favorites, _item.favorited, value)
-                  : _item.stats.favorites,
-            ),
-          );
-        });
-        _showMessage(
+        setState(
+          () => _item = _item.withFavorite(
+            platform: platform ? value : null,
+            saved: widget.controller.isSaved(_item),
+          ),
+        );
+        showDetailMessage(
+          context,
           warning ??
               (platform
                   ? (value ? '已收藏到小红书' : '已取消小红书收藏')
@@ -979,53 +581,11 @@ class _DetailScreenState extends State<DetailScreen> {
         final warning = await widget.controller.follow(_item.author.ref, value);
         if (!mounted) return;
         setState(() => _following = value);
-        _showMessage(warning ?? (value ? '已关注' : '已取消关注'));
+        showDetailMessage(context, warning ?? (value ? '已关注' : '已取消关注'));
       },
       success: '',
       showSuccess: false,
     );
-  }
-
-  Future<void> _blockAuthor() async {
-    final changed = await toggleAuthorBlock(
-      context,
-      widget.controller,
-      _item.author,
-    );
-    if (!mounted || !changed) return;
-    if (widget.controller.isAuthorBlocked(_item.author.ref)) {
-      Navigator.pop(context);
-    }
-  }
-
-  Future<void> _blockForum() async {
-    final forum = _item.forumName;
-    if (forum.isEmpty) return;
-    final blocked = widget.controller.isForumBlocked(forum);
-    if (!blocked) {
-      final confirmed = await showDialog<bool>(
-        context: context,
-        builder: (BuildContext context) => AlertDialog(
-          title: Text('屏蔽 $forum吧？'),
-          content: const Text('屏蔽后，这个吧的主题不会再出现在首页、搜索、历史和收藏列表中。'),
-          actions: <Widget>[
-            TextButton(
-              onPressed: () => Navigator.pop(context, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, true),
-              child: const Text('屏蔽'),
-            ),
-          ],
-        ),
-      );
-      if (confirmed != true || !mounted) return;
-    }
-    await widget.controller.setForumBlocked(forum, !blocked);
-    if (!mounted) return;
-    _showMessage(blocked ? '已解除屏蔽 $forum吧' : '已屏蔽 $forum吧');
-    if (!blocked) Navigator.pop(context);
   }
 
   void _openForum() {
@@ -1045,7 +605,7 @@ class _DetailScreenState extends State<DetailScreen> {
       context,
       MaterialPageRoute<void>(
         builder: (_) =>
-            _TiebaInteractionScreen(controller: widget.controller, item: _item),
+            TiebaInteractionScreen(controller: widget.controller, item: _item),
       ),
     );
   }
@@ -1068,79 +628,26 @@ class _DetailScreenState extends State<DetailScreen> {
     widget.controller.requestSearchNavigation(SourceId.xhs, topic);
   }
 
-  void _openImage(SourceId source, MediaItem media, {List<MediaItem>? items}) {
-    Navigator.push<void>(
-      context,
-      MaterialPageRoute<void>(
-        builder: (_) => MediaPreviewScreen(
-          source: source,
-          media: media,
-          mediaItems: items ?? _item.media,
-        ),
+  void _openImage(MediaItem media) =>
+      openDetailImage(context, _item.ref.source, media, _item.media);
+
+  Future<void> _toggleLocalSave() => _runAction(() async {
+    await widget.controller.setLocalSaved(
+      _item,
+      !widget.controller.isSaved(_item),
+    );
+    if (mounted) setState(() => _item = _resolvedItem(_item));
+  }, success: '本地收藏已更新');
+
+  void _scrollToTop() {
+    if (!_scrollController.hasClients) return;
+    unawaited(
+      _scrollController.animateTo(
+        0,
+        duration: const Duration(milliseconds: 280),
+        curve: Curves.easeOut,
       ),
     );
-  }
-
-  void _openFloorReplies(FeedComment comment) {
-    Navigator.push<void>(
-      context,
-      MaterialPageRoute<void>(
-        builder: (_) => _FloorRepliesScreen(
-          controller: widget.controller,
-          contentRef: _item.ref,
-          comment: comment,
-          originalPosterId: _item.author.id,
-          onCommentChanged: _rememberCommentLike,
-          commentLikeUpdates: _commentLikeUpdates,
-          pendingCommentLikes: _pendingCommentLikes,
-          onCommentLikeStatusChanged: _commentLikeStatusChanged,
-          drafts: _drafts,
-          readingPreferences: _readingPreferences,
-        ),
-      ),
-    );
-  }
-
-  void _rememberCommentLike(FeedComment comment) {
-    if (!mounted) return;
-    setState(() => _commentLikeUpdates[comment.ref.id] = comment);
-  }
-
-  void _commentLikeStatusChanged(Object? error) {
-    if (!mounted) return;
-    setState(() {});
-    if (error != null) {
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text(safeSourceMessage(error))));
-    }
-  }
-
-  Future<void> _likeComment(FeedComment comment) async {
-    if (!_pendingCommentLikes.add(comment.ref.id)) return;
-    final value = comment.liked != true;
-    setState(() {});
-    try {
-      await widget.controller.commentLike(_item.ref, comment.ref, value);
-      _rememberCommentLike(_confirmedCommentLike(comment, value));
-    } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(safeSourceMessage(error))));
-      }
-    } finally {
-      _pendingCommentLikes.remove(comment.ref.id);
-      if (mounted) setState(() {});
-    }
-  }
-
-  Future<void> _comment() async {
-    await _composeAndSend();
-  }
-
-  Future<void> _reply(FeedComment comment) async {
-    await _composeAndSend(target: comment);
   }
 
   Future<void> _composeAndSend({FeedComment? target}) async {
@@ -1169,10 +676,10 @@ class _DetailScreenState extends State<DetailScreen> {
       );
       if (!mounted || !sent) return;
       if (handoff) {
-        _showMessage('正文已复制，草稿保留；请在官方网页核对回复对象后手动发送');
+        showDetailMessage(context, '正文已复制，草稿保留；请在官方网页核对回复对象后手动发送');
         _openTiebaInteraction();
       } else {
-        _showMessage(target == null ? '评论已发送' : '回复已发送');
+        showDetailMessage(context, target == null ? '评论已发送' : '回复已发送');
         await _load();
       }
     } finally {
@@ -1189,10 +696,11 @@ class _DetailScreenState extends State<DetailScreen> {
     setState(() => _working = true);
     try {
       await action();
-      if (mounted && showSuccess) _showMessage(success);
+      if (mounted && showSuccess) showDetailMessage(context, success);
     } catch (error) {
       if (mounted) {
-        _showMessage(
+        showDetailMessage(
+          context,
           error is FormatException
               ? safeLocalMessage(error)
               : safeSourceMessage(error),
@@ -1204,244 +712,50 @@ class _DetailScreenState extends State<DetailScreen> {
     }
   }
 
-  void _showMessage(String message, {bool error = false}) {
-    final messenger = ScaffoldMessenger.of(context);
-    messenger.hideCurrentSnackBar();
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text(message),
-        backgroundColor: error ? Theme.of(context).colorScheme.error : null,
-      ),
-    );
-  }
-
-  int _changedCount(int current, bool oldValue, bool newValue) {
-    if (oldValue == newValue) return current;
-    return (current + (newValue ? 1 : -1)).clamp(0, 1 << 31);
-  }
-
   @override
   Widget build(BuildContext context) {
     final detail = _detail;
-    final comments = widget.controller.prepareComments(
-      _comments
-          .map(
-            (comment) => _expandedReplies.contains(comment.ref.id)
-                ? comment.copyWith(replies: _inlineReplies[comment.ref.id])
-                : comment,
-          )
-          .map(
-            (comment) => _withCommentLikeUpdates(comment, _commentLikeUpdates),
-          )
-          .toList(),
-    );
-    final answers = widget.controller.prepareItems(_answers);
     final tiebaThread = _item.ref.source == SourceId.tieba;
     return Scaffold(
       appBar: AppBar(
         title: Text(_item.ref.source.label),
         actions: <Widget>[
-          PopupMenuButton<String>(
-            tooltip: '更多操作',
-            enabled: !_working,
-            onSelected: (String action) {
-              switch (action) {
-                case 'offline':
-                  unawaited(_downloadOffline());
-                  break;
-                case 'offlineLibrary':
-                  Navigator.push<void>(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) =>
-                          OfflineLibraryScreen(controller: widget.controller),
-                    ),
-                  );
-                  break;
-                case 'continueThread':
-                  unawaited(_continueThread());
-                  break;
-                case 'localSave':
-                  unawaited(
-                    _runAction(() async {
-                      await widget.controller.setLocalSaved(
-                        _item,
-                        !widget.controller.isSaved(_item),
-                      );
-                      if (mounted) setState(() => _item = _resolvedItem(_item));
-                    }, success: '本地收藏已更新'),
-                  );
-                  break;
-                case 'readLater':
-                  unawaited(_toggleReadLater());
-                  break;
-                case 'copyLink':
-                  unawaited(_copyContent(link: true));
-                  break;
-                case 'copyText':
-                  unawaited(_copyContent(link: false));
-                  break;
-                case 'share':
-                  unawaited(_shareContent());
-                  break;
-                case 'readingSettings':
-                  unawaited(_showReadingPreferences());
-                  break;
-                case 'completed':
-                  unawaited(_toggleCompleted());
-                  break;
-                case 'jumpPage':
-                  unawaited(_choosePage());
-                  break;
-                case 'top':
-                  if (_scrollController.hasClients) {
-                    unawaited(
-                      _scrollController.animateTo(
-                        0,
-                        duration: const Duration(milliseconds: 280),
-                        curve: Curves.easeOut,
-                      ),
-                    );
-                  }
-                  break;
-                case 'reverse':
-                  unawaited(_setThreadView(reverse: !_reverse));
-                  break;
-                case 'onlyOriginalPoster':
-                  unawaited(
-                    _setThreadView(onlyOriginalPoster: !_onlyOriginalPoster),
-                  );
-                  break;
-                case 'blockForum':
-                  unawaited(_blockForum());
-                  break;
-                case 'blockAuthor':
-                  unawaited(_blockAuthor());
-                  break;
-                case 'openForum':
-                  _openForum();
-                  break;
-              }
-            },
-            itemBuilder: (_) => <PopupMenuEntry<String>>[
-              if (hasAuthorIdentity(_item.author))
-                PopupMenuItem<String>(
-                  value: 'blockAuthor',
-                  child: Text(
-                    widget.controller.isAuthorBlocked(_item.author.ref)
-                        ? '解除屏蔽作者'
-                        : '屏蔽作者',
-                  ),
-                ),
-              PopupMenuItem(
-                value: 'offline',
-                enabled: _detail != null && !_offlineSaving,
-                child: Text(_offlineSaving ? '正在下载…' : '下载离线正文与图片'),
-              ),
-              const PopupMenuItem(
-                value: 'offlineLibrary',
-                child: Text('管理离线下载'),
-              ),
-              if (tiebaThread &&
-                  (_previousReading?.floor ?? 0) > 0 &&
-                  !_reverse &&
-                  !_onlyOriginalPoster)
-                PopupMenuItem(
-                  value: 'continueThread',
-                  child: Text('继续追楼（上次 ${_previousReading!.floor} 楼）'),
-                ),
-              if (_item.ref.source == SourceId.xhs)
-                CheckedPopupMenuItem<String>(
-                  value: 'localSave',
-                  checked: widget.controller.isSaved(_item),
-                  child: const Text('保存到本机（独立于平台收藏）'),
-                ),
-              CheckedPopupMenuItem<String>(
-                value: 'readLater',
-                enabled: !_readLaterWorking && _item.ref.id.isNotEmpty,
-                checked: _readLater ?? false,
-                child: Text(
-                  _readLaterWorking
-                      ? _readLater == null
-                            ? '正在读取稍后阅读…'
-                            : '正在更新稍后阅读…'
-                      : _readLater == null
-                      ? '重试读取稍后阅读状态'
-                      : _readLater!
-                      ? '移出稍后阅读'
-                      : '加入稍后阅读',
-                ),
-              ),
-              PopupMenuItem<String>(
-                value: 'copyLink',
-                enabled: contentLink(_item.ref) != null,
-                child: const Text('复制帖子链接'),
-              ),
-              PopupMenuItem<String>(
-                value: 'copyText',
-                enabled: contentText(_item, body: _detail?.body).isNotEmpty,
-                child: const Text('复制正文'),
-              ),
-              PopupMenuItem<String>(
-                value: 'share',
-                enabled: contentLink(_item.ref) != null,
-                child: const Text('分享帖子链接'),
-              ),
-              const PopupMenuItem<String>(
-                value: 'readingSettings',
-                child: Text('字号与行距'),
-              ),
-              CheckedPopupMenuItem<String>(
-                value: 'completed',
-                checked: _completed,
-                child: Text(_completed ? '标记未读' : '标记已读'),
-              ),
-              const PopupMenuItem<String>(value: 'top', child: Text('返回顶部')),
-              if (tiebaThread) ...<PopupMenuEntry<String>>[
-                const PopupMenuDivider(),
-                PopupMenuItem<String>(
-                  value: 'jumpPage',
-                  enabled: !_loading,
-                  child: Text(
-                    _totalPages > 0
-                        ? '跳转页码（$_currentPage/$_totalPages）'
-                        : '跳转页码（第 $_currentPage 页）',
-                  ),
-                ),
-                CheckedPopupMenuItem<String>(
-                  value: 'reverse',
-                  enabled: !_loading,
-                  checked: _reverse,
-                  child: const Text('倒序浏览'),
-                ),
-                CheckedPopupMenuItem<String>(
-                  value: 'onlyOriginalPoster',
-                  enabled: !_loading,
-                  checked: _onlyOriginalPoster,
-                  child: const Text('只看楼主'),
-                ),
-                if (_item.forumName.isNotEmpty)
-                  PopupMenuItem<String>(
-                    value: 'openForum',
-                    child: Text('进入 ${_item.forumName}吧'),
-                  ),
-                if (_item.forumName.isNotEmpty)
-                  PopupMenuItem<String>(
-                    value: 'blockForum',
-                    child: Text(
-                      widget.controller.isForumBlocked(_item.forumName)
-                          ? '解除屏蔽 ${_item.forumName}吧'
-                          : '屏蔽 ${_item.forumName}吧',
-                    ),
-                  ),
-              ],
-            ],
+          DetailActionMenu(
+            controller: widget.controller,
+            item: _item,
+            detail: detail,
+            working: _working,
+            completed: _completed,
+            continueFloor: tiebaThread && !_reverse && !_onlyOriginalPoster
+                ? _previousReading?.floor ?? 0
+                : 0,
+            onContinue: _continueThread,
+            onLocalSave: _toggleLocalSave,
+            onReadingSettings: _showReadingPreferences,
+            onCompleted: _toggleCompleted,
+            onTop: _scrollToTop,
+            onForumTap: _openForum,
+            threadActions: tiebaThread
+                ? threadMenuEntries(
+                    currentPage: _currentPage,
+                    totalPages: _totalPages,
+                    loading: _loading,
+                    reverse: _reverse,
+                    onlyOriginalPoster: _onlyOriginalPoster,
+                    onChoosePage: _choosePage,
+                    onReverse: (value) => _setThreadView(reverse: value),
+                    onOnlyOriginalPoster: (value) =>
+                        _setThreadView(onlyOriginalPoster: value),
+                  )
+                : const [],
           ),
         ],
       ),
       body: RefreshIndicator(
         onRefresh: _load,
-        child: CustomScrollView(
+        child: NotificationListener<ScrollEndNotification>(
+          onNotification: _onScrollEnd,
+          child: CustomScrollView(
           controller: _scrollController,
           physics: const AlwaysScrollableScrollPhysics(),
           slivers: <Widget>[
@@ -1460,7 +774,7 @@ class _DetailScreenState extends State<DetailScreen> {
             else ...<Widget>[
               if (_error != null)
                 SliverToBoxAdapter(
-                  child: _InlineLoadFailure(
+                  child: DetailInlineLoadFailure(
                     message: '刷新失败：${safeSourceMessage(_error!)}',
                     onRetry: _loading ? null : _load,
                   ),
@@ -1468,14 +782,13 @@ class _DetailScreenState extends State<DetailScreen> {
               if (_item.media.isNotEmpty &&
                   (detail?.contentHtml.isEmpty ?? true))
                 SliverToBoxAdapter(
-                  child: _MediaCarousel(
+                  child: DetailMediaGallery(
                     item: _item,
-                    onOpenImage: (MediaItem media) =>
-                        _openImage(_item.ref.source, media),
+                    onOpenImage: _openImage,
                     onOpenVideo: (MediaItem media) => Navigator.push<void>(
                       context,
                       MaterialPageRoute<void>(
-                        builder: (_) => _VideoScreen(
+                        builder: (_) => DetailVideoScreen(
                           controller: widget.controller,
                           item: _item,
                           media: media,
@@ -1485,13 +798,12 @@ class _DetailScreenState extends State<DetailScreen> {
                   ),
                 ),
               SliverToBoxAdapter(
-                child: _DetailHeader(
+                child: DetailHeader(
                   item: _item,
                   body: detail?.body ?? _item.summary,
                   contentHtml: detail?.contentHtml ?? '',
                   showMedia: !widget.controller.hideMedia,
-                  onImage: (media) =>
-                      _openImage(_item.ref.source, media, items: _item.media),
+                  onImage: _openImage,
                   following: _following,
                   canFollow: _canFollow,
                   working: _working,
@@ -1507,256 +819,46 @@ class _DetailScreenState extends State<DetailScreen> {
                   readingPreferences: _readingPreferences,
                 ),
               ),
-              if (_item.ref.source == SourceId.zhihu &&
-                  _item.ref.contentKind == 'answer' &&
-                  _item.ref.parentId.isNotEmpty)
-                SliverToBoxAdapter(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    child: OutlinedButton.icon(
-                      icon: const Icon(Icons.question_answer_outlined),
-                      label: const Text('查看问题与其他回答'),
-                      onPressed: () => _openAnswer(
-                        FeedItem(
-                          ref: ContentRef(
-                            source: SourceId.zhihu,
-                            id: _item.ref.parentId,
-                            kind: 'question',
-                            token: 'question',
-                            url:
-                                'https://www.zhihu.com/question/${_item.ref.parentId}',
-                          ),
-                          title: _item.title,
-                          author: _item.author,
-                          stats: const ItemStats(),
-                        ),
-                      ),
-                    ),
-                  ),
+
+              if (_item.ref.source == SourceId.zhihu)
+                DetailAnswers(
+                  key: ObjectKey(detail),
+                  controller: widget.controller,
+                  item: _item,
+                  detail: detail,
+                  onOpen: _openAnswer,
                 ),
-              if (_item.ref.source == SourceId.zhihu &&
-                  _item.ref.contentKind == 'question') ...[
-                const SliverToBoxAdapter(
-                  child: Padding(
-                    padding: EdgeInsets.all(16),
-                    child: Text(
-                      '回答 · 默认排序',
-                      style: TextStyle(
-                        fontSize: 20,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ),
-                ),
-                SliverList.builder(
-                  itemCount: answers.length,
-                  itemBuilder: (context, index) {
-                    final answer = answers[index];
-                    return ListTile(
-                      key: ValueKey('answer-${answer.key}'),
-                      leading: AuthorAvatar(author: answer.author, radius: 18),
-                      title: Text(answer.author.name),
-                      subtitle: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            answer.summary,
-                            maxLines: 4,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          Text(
-                            '${answer.stats.likes} 赞同 · ${answer.stats.comments} 评论',
-                          ),
-                        ],
-                      ),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: () => _openAnswer(answer),
-                    );
-                  },
-                ),
-                SliverToBoxAdapter(
-                  child: Padding(
-                    padding: const EdgeInsets.all(12),
-                    child: Column(
-                      children: [
-                        if (_answersError != null)
-                          Text(safeSourceMessage(_answersError!)),
-                        if (_answersMore)
-                          OutlinedButton(
-                            onPressed: _answersLoading ? null : _loadAnswers,
-                            child: Text(
-                              _answersLoading
-                                  ? '正在加载回答…'
-                                  : _answersError == null
-                                  ? '继续阅读更多回答'
-                                  : '重试加载回答',
-                            ),
-                          ),
-                        if (answers.isEmpty && !_answersMore)
-                          const Text('暂无可读取的回答'),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 20, 16, 10),
-                  child: Row(
-                    children: <Widget>[
-                      Text(
-                        '评论',
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        '${comments.length}',
-                        style: Theme.of(context).textTheme.labelLarge,
-                      ),
-                      const Spacer(),
-                      if (tiebaThread)
-                        TextButton(
-                          onPressed: _loading ? null : _choosePage,
-                          child: Text(
-                            _totalPages > 0
-                                ? '$_currentPage/$_totalPages 页'
-                                : '第 $_currentPage 页',
-                          ),
-                        ),
-                      if (_onlyOriginalPoster)
-                        const Chip(
-                          visualDensity: VisualDensity.compact,
-                          label: Text('只看楼主'),
-                        ),
-                      if (_reverse) ...<Widget>[
-                        const SizedBox(width: 6),
-                        const Chip(
-                          visualDensity: VisualDensity.compact,
-                          label: Text('倒序'),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
+              DetailComments(
+                controller: widget.controller,
+                item: _item,
+                comments: _comments,
+                likes: _likes,
+                drafts: _drafts,
+                generation: _requestGeneration,
+                anchorKey: (id) =>
+                    _commentKeys.putIfAbsent(id, () => GlobalKey()),
+                loading: _loading,
+                loadingMore: _loadingMore,
+                hasMore: _hasMore,
+                paginationError: _paginationError,
+                currentPage: _currentPage,
+                totalPages: _totalPages,
+                previousCount: _previousReading?.replyCount ?? 0,
+                onlyOriginalPoster: _onlyOriginalPoster,
+                reverse: _reverse,
+                readingPreferences: _readingPreferences,
+                onChoosePage: _choosePage,
+                onLoadMore: _loadMore,
+                onReply: _canReply && !_working
+                    ? (comment) => _composeAndSend(target: comment)
+                    : null,
               ),
-              if (tiebaThread &&
-                  _previousReading != null &&
-                  _item.stats.comments > _previousReading!.replyCount &&
-                  _previousReading!.replyCount > 0)
-                SliverToBoxAdapter(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Text(
-                      '回复数比上次打开多 ${_item.stats.comments - _previousReading!.replyCount} 条',
-                    ),
-                  ),
-                ),
-              if (comments.isEmpty &&
-                  !_loading &&
-                  !_loadingMore &&
-                  _paginationError == null)
-                const SliverToBoxAdapter(
-                  child: AppStateView(
-                    icon: Icons.chat_bubble_outline_rounded,
-                    title: '还没有评论',
-                    message: '这里暂时没有加载到回复，稍后可以下拉刷新再看看。',
-                    compact: true,
-                  ),
-                )
-              else
-                SliverList.builder(
-                  itemCount: comments.length,
-                  itemBuilder: (BuildContext context, int index) {
-                    final comment = comments[index];
-                    return KeyedSubtree(
-                      key: comment.ref.id.isEmpty
-                          ? null
-                          : _commentKeys.putIfAbsent(
-                              comment.ref.id,
-                              () => GlobalKey(),
-                            ),
-                      child: _CommentTile(
-                        controller: widget.controller,
-                        comment: comment,
-                        originalPosterId: _item.author.id,
-                        density: widget.controller.density,
-                        canReply: _canReply && !_working,
-                        canLike: _canLikeComment,
-                        likeWorking: _pendingCommentLikes.contains(
-                          comment.ref.id,
-                        ),
-                        onLike: () => _likeComment(comment),
-                        onReply: () => _reply(comment),
-                        onOpenImage: (MediaItem media) => _openImage(
-                          comment.ref.source,
-                          media,
-                          items: comment.media,
-                        ),
-                        readingPreferences: _readingPreferences,
-                        onTopicTap: _item.ref.source == SourceId.xhs
-                            ? _openTopic
-                            : null,
-                        repliesLabel: _loadingReplies.contains(comment.ref.id)
-                            ? '正在加载…'
-                            : _expandedReplies.contains(comment.ref.id)
-                            ? '收起回复'
-                            : tiebaThread &&
-                                  comment.replyCount <= 5 &&
-                                  !_longReplies.contains(comment.ref.id)
-                            ? '就地展开 ${comment.replyCount} 条回复'
-                            : null,
-                        onOpenReplies:
-                            widget.controller.supportsFloorReplies(
-                                  _item.ref.source,
-                                ) &&
-                                comment.replyCount > 0
-                            ? () =>
-                                  tiebaThread &&
-                                      comment.replyCount <= 5 &&
-                                      !_longReplies.contains(comment.ref.id)
-                                  ? unawaited(_toggleInlineReplies(comment))
-                                  : _openFloorReplies(comment)
-                            : null,
-                      ),
-                    );
-                  },
-                ),
-              if (_loadingMore)
-                const SliverToBoxAdapter(
-                  child: Padding(
-                    padding: EdgeInsets.symmetric(vertical: 20),
-                    child: Center(
-                      child: SizedBox.square(
-                        dimension: 24,
-                        child: CircularProgressIndicator(strokeWidth: 2.5),
-                      ),
-                    ),
-                  ),
-                )
-              else if (_paginationError != null)
-                SliverToBoxAdapter(
-                  child: _InlineLoadFailure(
-                    message:
-                        '${comments.isEmpty ? '评论加载失败' : '加载更多回复失败'}：${safeSourceMessage(_paginationError!)}',
-                    onRetry: _loading ? null : _loadMore,
-                  ),
-                )
-              else if (_hasMore)
-                SliverToBoxAdapter(
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 6, 16, 18),
-                    child: OutlinedButton(
-                      onPressed: _loading ? null : _loadMore,
-                      child: const Text('加载更多回复'),
-                    ),
-                  ),
-                ),
-              const SliverToBoxAdapter(child: SizedBox(height: 92)),
             ],
           ],
         ),
       ),
-      bottomNavigationBar: _InteractionBar(
+      ),
+      bottomNavigationBar: DetailActionBar(
         item: _item,
         working: _working,
         canLike: _canLike,
@@ -1764,1187 +866,8 @@ class _DetailScreenState extends State<DetailScreen> {
         canComment: _canComment,
         onLike: _like,
         onFavorite: _favorite,
-        onComment: _comment,
+        onComment: _composeAndSend,
         onOfficialInteraction: tiebaThread ? _openTiebaInteraction : null,
-      ),
-    );
-  }
-}
-
-class _InlineLoadFailure extends StatelessWidget {
-  const _InlineLoadFailure({required this.message, required this.onRetry});
-
-  final String message;
-  final VoidCallback? onRetry;
-
-  @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.fromLTRB(16, 8, 16, 18),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        Text(
-          message,
-          style: TextStyle(color: Theme.of(context).colorScheme.error),
-        ),
-        TextButton.icon(
-          onPressed: onRetry,
-          icon: const Icon(Icons.refresh_rounded),
-          label: const Text('重试'),
-        ),
-      ],
-    ),
-  );
-}
-
-class _MediaCarousel extends StatefulWidget {
-  const _MediaCarousel({
-    required this.item,
-    required this.onOpenImage,
-    required this.onOpenVideo,
-  });
-
-  final FeedItem item;
-  final ValueChanged<MediaItem> onOpenImage;
-  final ValueChanged<MediaItem> onOpenVideo;
-
-  @override
-  State<_MediaCarousel> createState() => _MediaCarouselState();
-}
-
-class _MediaCarouselState extends State<_MediaCarousel> {
-  int _page = 0;
-
-  @override
-  Widget build(BuildContext context) {
-    final media = widget.item.media;
-    return AspectRatio(
-      aspectRatio: 1,
-      child: Stack(
-        fit: StackFit.expand,
-        children: <Widget>[
-          PageView.builder(
-            itemCount: media.length,
-            onPageChanged: (int value) => setState(() => _page = value),
-            itemBuilder: (BuildContext context, int index) {
-              final item = media[index];
-              final imageUrl = item.fullImageUrl;
-              return Material(
-                color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                child: InkWell(
-                  onTap: () => item.kind == 'video'
-                      ? widget.onOpenVideo(item)
-                      : widget.onOpenImage(item),
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: <Widget>[
-                      if (imageUrl.isNotEmpty)
-                        ProgressiveSourceNetworkImage(
-                          media: item,
-                          source: widget.item.ref.source,
-                          quality: MediaImageQuality.detail,
-                          fit: BoxFit.contain,
-                          maxDimension: 2560,
-                          errorBuilder: (context, error, stackTrace) =>
-                              const _MediaUnavailable(),
-                        )
-                      else
-                        const _MediaUnavailable(),
-                      if (item.kind == 'video')
-                        const Center(
-                          child: DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: Colors.black54,
-                              shape: BoxShape.circle,
-                            ),
-                            child: Padding(
-                              padding: EdgeInsets.all(12),
-                              child: Icon(
-                                Icons.play_arrow_rounded,
-                                color: Colors.white,
-                                size: 42,
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              );
-            },
-          ),
-          Positioned(
-            left: 12,
-            top: 12,
-            child: SourceBadge(source: widget.item.ref.source),
-          ),
-          if (media.length > 1)
-            Positioned(
-              right: 12,
-              top: 12,
-              child: Chip(
-                visualDensity: VisualDensity.compact,
-                label: Text('${_page + 1}/${media.length}'),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
-class _MediaUnavailable extends StatelessWidget {
-  const _MediaUnavailable();
-
-  @override
-  Widget build(BuildContext context) => Center(
-    child: Icon(
-      Icons.broken_image_outlined,
-      size: 54,
-      color: Theme.of(context).colorScheme.outline,
-    ),
-  );
-}
-
-class _DetailHeader extends StatelessWidget {
-  const _DetailHeader({
-    required this.item,
-    required this.body,
-    this.contentHtml = '',
-    this.showMedia = true,
-    required this.onImage,
-    required this.following,
-    required this.canFollow,
-    required this.working,
-    required this.onFollow,
-    required this.onForumTap,
-    required this.onAuthorTap,
-    required this.onTopicTap,
-    required this.readingPreferences,
-    required this.canOpenProfile,
-  });
-
-  final FeedItem item;
-  final String body;
-  final String contentHtml;
-  final bool showMedia;
-  final ValueChanged<MediaItem> onImage;
-  final bool following;
-  final bool canFollow;
-  final bool working;
-  final VoidCallback onFollow;
-  final VoidCallback onForumTap;
-  final VoidCallback onAuthorTap;
-  final ValueChanged<String> onTopicTap;
-  final ReadingPreferences readingPreferences;
-  final bool canOpenProfile;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Row(
-            children: <Widget>[
-              Expanded(
-                child: InkWell(
-                  onTap: canOpenProfile ? onAuthorTap : null,
-                  borderRadius: BorderRadius.circular(28),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    child: Row(
-                      children: <Widget>[
-                        AuthorAvatar(author: item.author, radius: 20),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Text(
-                            item.author.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context).textTheme.titleMedium,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              if (canFollow)
-                following
-                    ? OutlinedButton(
-                        onPressed: working ? null : onFollow,
-                        child: const Text('已关注'),
-                      )
-                    : FilledButton(
-                        onPressed: working ? null : onFollow,
-                        child: const Text('关注'),
-                      ),
-            ],
-          ),
-          const SizedBox(height: 18),
-          if (item.title.isNotEmpty) ...<Widget>[
-            Text(
-              item.title,
-              style: Theme.of(
-                context,
-              ).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w700),
-            ),
-            const SizedBox(height: 10),
-          ],
-          if (contentHtml.isNotEmpty && contentHtml.length <= 2 * 1024 * 1024)
-            StructuredBody(
-              content: contentHtml,
-              showImages: showMedia,
-              source: item.ref.source,
-              preferences: readingPreferences,
-              onImage: onImage,
-            )
-          else if (body.isNotEmpty)
-            SocialRichText(
-              text: body,
-              source: item.ref.source,
-              style: Theme.of(context).textTheme.bodyLarge?.copyWith(
-                fontSize: readingPreferences.fontSize,
-                height: readingPreferences.lineHeight,
-              ),
-              onTopicTap: item.ref.source == SourceId.xhs ? onTopicTap : null,
-            ),
-          if (item.tags.isNotEmpty) ...<Widget>[
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: item.tags
-                  .map(
-                    (String tag) => ActionChip(
-                      label: Text('#$tag'),
-                      onPressed: item.ref.source == SourceId.xhs
-                          ? () => onTopicTap(tag)
-                          : item.forumName.isEmpty
-                          ? null
-                          : onForumTap,
-                    ),
-                  )
-                  .toList(),
-            ),
-          ],
-          const SizedBox(height: 14),
-          Wrap(
-            spacing: 14,
-            runSpacing: 8,
-            children: <Widget>[
-              CompactStat(icon: Icons.favorite_border, value: item.stats.likes),
-              CompactStat(
-                icon: Icons.chat_bubble_outline,
-                value: item.stats.comments,
-              ),
-              CompactStat(
-                icon: Icons.bookmark_border,
-                value: item.stats.favorites,
-              ),
-              if (item.stats.views > 0)
-                CompactStat(
-                  icon: Icons.visibility_outlined,
-                  value: item.stats.views,
-                ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-FeedComment _confirmedCommentLike(FeedComment comment, bool value) {
-  // When the snapshot did not expose a state, its count cannot safely be
-  // incremented: the source may have found it was already liked on the web.
-  final delta = comment.liked == null || comment.liked == value
-      ? 0
-      : value
-      ? 1
-      : -1;
-  return comment.copyWith(
-    liked: value,
-    likes: (comment.likes + delta).clamp(0, 1 << 31),
-  );
-}
-
-FeedComment _withCommentLikeUpdates(
-  FeedComment comment,
-  Map<String, FeedComment> updates,
-) {
-  final update = updates[comment.ref.id];
-  return comment.copyWith(
-    liked: update?.liked,
-    likes: update?.likes,
-    replies: comment.replies
-        .map((reply) => _withCommentLikeUpdates(reply, updates))
-        .toList(),
-  );
-}
-
-void _reconcileCommentLikes(
-  Iterable<FeedComment> comments,
-  Map<String, FeedComment> updates,
-  Map<String, FeedComment> beforeRead,
-) {
-  for (final comment in comments) {
-    // A new confirmed mutation must win over an older in-flight read. Later
-    // refreshes with an explicit state may replace a pre-existing override.
-    if (comment.liked != null &&
-        identical(updates[comment.ref.id], beforeRead[comment.ref.id])) {
-      updates.remove(comment.ref.id);
-    }
-    _reconcileCommentLikes(comment.replies, updates, beforeRead);
-  }
-}
-
-class _CommentTile extends StatelessWidget {
-  const _CommentTile({
-    required this.controller,
-    required this.comment,
-    required this.originalPosterId,
-    required this.density,
-    required this.canReply,
-    required this.onReply,
-    required this.onOpenImage,
-    this.onOpenReplies,
-    this.repliesLabel,
-    this.onTopicTap,
-    this.canLike = false,
-    this.likeWorking = false,
-    this.onLike,
-    this.readingPreferences = const ReadingPreferences(),
-  });
-
-  final FeedComment comment;
-  final MixsocialController controller;
-  final String originalPosterId;
-  final FeedDensity density;
-  final bool canReply;
-  final VoidCallback onReply;
-  final ValueChanged<MediaItem> onOpenImage;
-  final VoidCallback? onOpenReplies;
-  final String? repliesLabel;
-  final ValueChanged<String>? onTopicTap;
-  final bool canLike;
-  final bool likeWorking;
-  final VoidCallback? onLike;
-  final ReadingPreferences readingPreferences;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: EdgeInsets.fromLTRB(
-        16,
-        density == FeedDensity.compact ? 5 : 8,
-        16,
-        density == FeedDensity.comfortable ? 18 : 12,
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          AuthorAvatar(author: comment.author, radius: 17),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Row(
-                  children: <Widget>[
-                    Flexible(
-                      child: Text(
-                        comment.author.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: Theme.of(context).textTheme.labelLarge,
-                      ),
-                    ),
-                    if (comment.author.id.isNotEmpty &&
-                        comment.author.id == originalPosterId) ...<Widget>[
-                      const SizedBox(width: 6),
-                      const Badge(label: Text('楼主')),
-                    ],
-                    const Spacer(),
-                    if (hasAuthorIdentity(comment.author))
-                      IconButton(
-                        tooltip: '关注与屏蔽评论作者',
-                        onPressed: () => showAuthorActions(
-                          context,
-                          controller,
-                          comment.author,
-                        ),
-                        icon: const Icon(Icons.more_horiz, size: 18),
-                      ),
-                    Text(
-                      <String>[
-                        if (comment.floor > 0) '${comment.floor}楼',
-                        if (comment.publishedAt != null)
-                          _commentTime(comment.publishedAt!),
-                      ].join(' · '),
-                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                        color: Theme.of(context).colorScheme.outline,
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 4),
-                SocialRichText(
-                  text: comment.body,
-                  source: comment.ref.source,
-                  style: TextStyle(
-                    fontSize: readingPreferences.fontSize,
-                    height: readingPreferences.lineHeight,
-                  ),
-                  onTopicTap: onTopicTap,
-                ),
-                if (comment.media.isNotEmpty) ...<Widget>[
-                  const SizedBox(height: 8),
-                  _CommentMediaStrip(
-                    media: comment.media,
-                    source: comment.ref.source,
-                    onOpenImage: onOpenImage,
-                  ),
-                ],
-                if (comment.replies.isNotEmpty ||
-                    onOpenReplies != null) ...<Widget>[
-                  const SizedBox(height: 8),
-                  DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: Theme.of(
-                        context,
-                      ).colorScheme.surfaceContainerHighest,
-                      borderRadius: BorderRadius.circular(9),
-                    ),
-                    child: Padding(
-                      padding: const EdgeInsets.all(10),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: <Widget>[
-                          for (final reply in comment.replies)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 5),
-                              child: GestureDetector(
-                                onLongPress: hasAuthorIdentity(reply.author)
-                                    ? () => showAuthorActions(
-                                        context,
-                                        controller,
-                                        reply.author,
-                                      )
-                                    : null,
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: <Widget>[
-                                    SocialRichText(
-                                      text: reply.body,
-                                      source: reply.ref.source,
-                                      style: TextStyle(
-                                        fontSize: readingPreferences.fontSize,
-                                        height: readingPreferences.lineHeight,
-                                      ),
-                                      onTopicTap: onTopicTap,
-                                      leading: <InlineSpan>[
-                                        TextSpan(
-                                          text: '${reply.author.name}：',
-                                          style: const TextStyle(
-                                            fontWeight: FontWeight.w600,
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                    if (reply.media.isNotEmpty) ...<Widget>[
-                                      const SizedBox(height: 6),
-                                      _CommentMediaStrip(
-                                        media: reply.media,
-                                        source: reply.ref.source,
-                                        onOpenImage: onOpenImage,
-                                        dimension: 68,
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                              ),
-                            ),
-                          if (onOpenReplies != null)
-                            TextButton(
-                              onPressed: onOpenReplies,
-                              style: TextButton.styleFrom(
-                                padding: EdgeInsets.zero,
-                                visualDensity: VisualDensity.compact,
-                              ),
-                              child: Text(
-                                repliesLabel ??
-                                    (comment.replyCount > comment.replies.length
-                                        ? '查看全部 ${comment.replyCount} 条回复'
-                                        : '查看楼中楼'),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 5),
-                Row(
-                  children: <Widget>[
-                    if (canLike)
-                      TextButton.icon(
-                        key: ValueKey<String>('comment-like-${comment.ref.id}'),
-                        onPressed: likeWorking ? null : onLike,
-                        icon: likeWorking
-                            ? const SizedBox.square(
-                                dimension: 16,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                ),
-                              )
-                            : Icon(
-                                comment.liked == true
-                                    ? Icons.thumb_up_alt
-                                    : Icons.thumb_up_alt_outlined,
-                                size: 17,
-                              ),
-                        label: Text(
-                          '${comment.likes}',
-                          semanticsLabel:
-                              '${comment.liked == true ? '取消评论点赞' : '点赞评论'}，${comment.likes}个赞',
-                        ),
-                        style: TextButton.styleFrom(
-                          visualDensity: VisualDensity.compact,
-                          foregroundColor: comment.liked == true
-                              ? Theme.of(context).colorScheme.primary
-                              : Theme.of(context).colorScheme.onSurfaceVariant,
-                        ),
-                      )
-                    else
-                      CompactStat(
-                        icon: Icons.thumb_up_alt_outlined,
-                        value: comment.likes,
-                      ),
-                    if (canReply) ...<Widget>[
-                      const SizedBox(width: 12),
-                      TextButton(onPressed: onReply, child: const Text('回复')),
-                    ],
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _CommentMediaStrip extends StatelessWidget {
-  const _CommentMediaStrip({
-    required this.media,
-    required this.source,
-    required this.onOpenImage,
-    this.dimension = 92,
-  });
-
-  final List<MediaItem> media;
-  final SourceId source;
-  final ValueChanged<MediaItem> onOpenImage;
-  final double dimension;
-
-  @override
-  Widget build(BuildContext context) => SizedBox(
-    height: dimension,
-    child: ListView.separated(
-      scrollDirection: Axis.horizontal,
-      itemCount: media.length,
-      separatorBuilder: (_, _) => const SizedBox(width: 6),
-      itemBuilder: (BuildContext context, int index) {
-        final item = media[index];
-        return Semantics(
-          button: true,
-          label: '查看评论图片 ${index + 1}',
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: Material(
-              color: Theme.of(context).colorScheme.surfaceContainerHighest,
-              child: InkWell(
-                onTap: () => onOpenImage(item),
-                child: SizedBox.square(
-                  dimension: dimension,
-                  child: SourceNetworkImage(
-                    url: item.previewImageUrl,
-                    source: source,
-                    fit: BoxFit.cover,
-                    maxDimension: 512,
-                    semanticLabel: '评论图片 ${index + 1}',
-                    errorBuilder: (_, _, _) => const ColoredBox(
-                      color: Colors.transparent,
-                      child: Icon(Icons.broken_image_outlined),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    ),
-  );
-}
-
-class _FloorRepliesScreen extends StatefulWidget {
-  const _FloorRepliesScreen({
-    required this.controller,
-    required this.contentRef,
-    required this.comment,
-    required this.originalPosterId,
-    required this.onCommentChanged,
-    required this.commentLikeUpdates,
-    required this.pendingCommentLikes,
-    required this.onCommentLikeStatusChanged,
-    required this.drafts,
-    required this.readingPreferences,
-  });
-
-  final MixsocialController controller;
-  final ContentRef contentRef;
-  final FeedComment comment;
-  final String originalPosterId;
-  final ValueChanged<FeedComment> onCommentChanged;
-  final Map<String, FeedComment> commentLikeUpdates;
-  final Set<String> pendingCommentLikes;
-  final ValueChanged<Object?> onCommentLikeStatusChanged;
-  final CommentDraftStore drafts;
-  final ReadingPreferences readingPreferences;
-
-  @override
-  State<_FloorRepliesScreen> createState() => _FloorRepliesScreenState();
-}
-
-class _FloorRepliesScreenState extends State<_FloorRepliesScreen> {
-  final ScrollController _scrollController = ScrollController();
-  Map<String, FeedComment> get _commentLikeUpdates => widget.commentLikeUpdates;
-  Set<String> get _pendingCommentLikes => widget.pendingCommentLikes;
-  late List<FeedComment> _replies = widget.controller.prepareComments(
-    widget.comment.replies,
-  );
-  String _nextCursor = '';
-  Object? _error;
-  bool _errorOnLoadMore = false;
-  bool _hasMore = false;
-  bool _loading = true;
-  bool _loadingMore = false;
-  bool _working = false;
-  int _requestGeneration = 0;
-
-  void _relationshipsChanged() {
-    if (mounted) setState(() {});
-  }
-
-  bool get _canReply =>
-      widget.contentRef.source == SourceId.tieba ||
-      widget.controller.supports(
-        widget.contentRef.source,
-        SourceCapability.reply,
-      );
-
-  bool get _canLikeComment => widget.controller.supports(
-    widget.contentRef.source,
-    SourceCapability.commentLike,
-  );
-
-  Future<void> _likeComment(FeedComment comment) async {
-    if (!_pendingCommentLikes.add(comment.ref.id)) return;
-    final value = comment.liked != true;
-    Object? failure;
-    widget.onCommentLikeStatusChanged(null);
-    setState(() {});
-    try {
-      await widget.controller.commentLike(
-        widget.contentRef,
-        comment.ref,
-        value,
-      );
-      final updated = _confirmedCommentLike(comment, value);
-      // The parent route remains mounted; synchronize its root and previews
-      // even if this route was closed while the server response was pending.
-      widget.onCommentChanged(updated);
-      if (mounted) {
-        setState(() => _commentLikeUpdates[comment.ref.id] = updated);
-      }
-    } catch (error) {
-      failure = error;
-      if (mounted) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text(safeSourceMessage(error))));
-      }
-    } finally {
-      _pendingCommentLikes.remove(comment.ref.id);
-      // A request outlives this route when the user goes back while waiting.
-      // Rebuild the still-mounted parent after releasing the shared guard,
-      // and deliver failures there if this route can no longer display them.
-      widget.onCommentLikeStatusChanged(mounted ? null : failure);
-      if (mounted) setState(() {});
-    }
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    widget.controller.addListener(_relationshipsChanged);
-    _scrollController.addListener(() {
-      if (_error == null && _scrollController.position.extentAfter < 420) {
-        unawaited(_loadMore());
-      }
-    });
-    unawaited(_load());
-  }
-
-  @override
-  void dispose() {
-    widget.controller.removeListener(_relationshipsChanged);
-    _scrollController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _load() async {
-    if (!mounted) return;
-    final generation = ++_requestGeneration;
-    setState(() {
-      _loading = true;
-      _loadingMore = false;
-      _error = null;
-      _errorOnLoadMore = false;
-    });
-    try {
-      final page = await widget.controller.floorReplies(widget.comment.ref);
-      if (!mounted || generation != _requestGeneration) return;
-      setState(() {
-        _replies = _mergeReplies(page.comments);
-        _nextCursor = page.nextCursor;
-        _hasMore = page.hasMore && page.nextCursor.isNotEmpty;
-      });
-    } catch (error) {
-      if (mounted && generation == _requestGeneration) {
-        setState(() => _error = error);
-      }
-    } finally {
-      if (mounted && generation == _requestGeneration) {
-        setState(() => _loading = false);
-      }
-    }
-  }
-
-  List<FeedComment> _mergeReplies(Iterable<FeedComment> incoming) {
-    final result = List<FeedComment>.of(_replies);
-    final indices = <String, int>{
-      for (var index = 0; index < result.length; index++)
-        if (result[index].ref.id.isNotEmpty) result[index].ref.id: index,
-    };
-    for (final comment in widget.controller.prepareComments(incoming)) {
-      final index = indices[comment.ref.id];
-      if (index == null) {
-        if (comment.ref.id.isNotEmpty) indices[comment.ref.id] = result.length;
-        result.add(comment);
-      } else {
-        result[index] = comment;
-      }
-    }
-    return result;
-  }
-
-  Future<void> _loadMore() async {
-    if (!mounted ||
-        _loading ||
-        _loadingMore ||
-        !_hasMore ||
-        _nextCursor.isEmpty) {
-      return;
-    }
-    final generation = _requestGeneration;
-    final cursor = _nextCursor;
-    setState(() {
-      _loadingMore = true;
-      _error = null;
-    });
-    try {
-      final page = await widget.controller.floorReplies(
-        widget.comment.ref,
-        cursor: cursor,
-      );
-      if (!mounted || generation != _requestGeneration) return;
-      setState(() {
-        _replies = _mergeReplies(page.comments);
-        _nextCursor = page.nextCursor;
-        _hasMore =
-            page.hasMore &&
-            page.nextCursor.isNotEmpty &&
-            page.nextCursor != cursor;
-      });
-    } catch (error) {
-      if (mounted && generation == _requestGeneration) {
-        setState(() {
-          _error = error;
-          _errorOnLoadMore = true;
-        });
-      }
-    } finally {
-      if (mounted && generation == _requestGeneration) {
-        setState(() => _loadingMore = false);
-      }
-    }
-  }
-
-  void _openImage(
-    SourceId source,
-    MediaItem media, {
-    List<MediaItem> items = const <MediaItem>[],
-  }) {
-    Navigator.push<void>(
-      context,
-      MaterialPageRoute<void>(
-        builder: (_) =>
-            MediaPreviewScreen(source: source, media: media, mediaItems: items),
-      ),
-    );
-  }
-
-  Future<void> _reply(FeedComment target) async {
-    if (_working) return;
-    setState(() => _working = true);
-    final handoff = !widget.controller.supports(
-      widget.contentRef.source,
-      SourceCapability.reply,
-    );
-    try {
-      final sent = await showCommentComposer(
-        context,
-        title: '回复 ${target.author.name}',
-        hint: '输入回复内容',
-        replyPreview:
-            '${target.floor > 0 ? '${target.floor}楼 · ' : ''}${target.author.name}：${target.body}',
-        draftKey: CommentDraftStore.draftKey(
-          widget.contentRef,
-          target: target.ref,
-        ),
-        drafts: widget.drafts,
-        externalHandoff: handoff,
-        onSend: (body) => handoff
-            ? Clipboard.setData(ClipboardData(text: body))
-            : widget.controller.reply(widget.contentRef, target.ref, body),
-      );
-      if (!mounted || !sent) return;
-      if (handoff) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('正文已复制，草稿保留；请在官方网页核对回复对象后手动发送')),
-        );
-        await Navigator.push<void>(
-          context,
-          MaterialPageRoute<void>(
-            builder: (_) => _TiebaInteractionScreen(
-              controller: widget.controller,
-              item: FeedItem(
-                ref: widget.contentRef,
-                title: '贴吧回复',
-                author: target.author,
-                stats: const ItemStats(),
-              ),
-            ),
-          ),
-        );
-        return;
-      }
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('回复已发送')));
-      await _load();
-    } catch (error) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(safeSourceMessage(error)),
-          backgroundColor: Theme.of(context).colorScheme.error,
-        ),
-      );
-    } finally {
-      if (mounted) setState(() => _working = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final parent = _withCommentLikeUpdates(widget.comment, _commentLikeUpdates);
-    final replies = widget.controller
-        .prepareComments(_replies)
-        .map((comment) => _withCommentLikeUpdates(comment, _commentLikeUpdates))
-        .toList();
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(
-          widget.comment.floor > 0 ? '${widget.comment.floor}楼的回复' : '楼中楼回复',
-        ),
-      ),
-      body: RefreshIndicator(
-        onRefresh: _load,
-        child: CustomScrollView(
-          controller: _scrollController,
-          physics: const AlwaysScrollableScrollPhysics(),
-          slivers: <Widget>[
-            if (_loading)
-              const SliverToBoxAdapter(
-                child: LinearProgressIndicator(minHeight: 2),
-              ),
-            if (!widget.controller.isAuthorBlocked(parent.author.ref))
-              SliverToBoxAdapter(
-                child: _CommentTile(
-                  controller: widget.controller,
-                  comment: parent.copyWith(replies: const <FeedComment>[]),
-                  originalPosterId: widget.originalPosterId,
-                  density: widget.controller.density,
-                  readingPreferences: widget.readingPreferences,
-                  canReply: _canReply && !_working,
-                  canLike: _canLikeComment,
-                  likeWorking: _pendingCommentLikes.contains(parent.ref.id),
-                  onLike: () => _likeComment(parent),
-                  onReply: () => _reply(widget.comment),
-                  onOpenImage: (MediaItem media) => _openImage(
-                    widget.comment.ref.source,
-                    media,
-                    items: widget.comment.media,
-                  ),
-                  onTopicTap: widget.comment.ref.source == SourceId.xhs
-                      ? (String topic) => widget.controller
-                            .requestSearchNavigation(SourceId.xhs, topic)
-                      : null,
-                ),
-              ),
-            const SliverToBoxAdapter(child: Divider(height: 1)),
-            if (_error != null)
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Text('读取回复失败：${safeSourceMessage(_error!)}'),
-                      TextButton(
-                        onPressed: _loading || _loadingMore
-                            ? null
-                            : _errorOnLoadMore
-                            ? _loadMore
-                            : _load,
-                        child: const Text('重试加载回复'),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            if (!_loading && replies.isEmpty)
-              const SliverToBoxAdapter(
-                child: Padding(
-                  padding: EdgeInsets.all(24),
-                  child: Center(child: Text('没有加载到楼中楼回复')),
-                ),
-              )
-            else
-              SliverList.builder(
-                itemCount: replies.length,
-                itemBuilder: (BuildContext context, int index) => _CommentTile(
-                  controller: widget.controller,
-                  comment: replies[index],
-                  originalPosterId: widget.originalPosterId,
-                  density: widget.controller.density,
-                  readingPreferences: widget.readingPreferences,
-                  canReply: _canReply && !_working,
-                  canLike: _canLikeComment,
-                  likeWorking: _pendingCommentLikes.contains(
-                    replies[index].ref.id,
-                  ),
-                  onLike: () => _likeComment(replies[index]),
-                  onReply: () => _reply(replies[index]),
-                  onOpenImage: (MediaItem media) => _openImage(
-                    replies[index].ref.source,
-                    media,
-                    items: replies[index].media,
-                  ),
-                  onTopicTap: replies[index].ref.source == SourceId.xhs
-                      ? (String topic) => widget.controller
-                            .requestSearchNavigation(SourceId.xhs, topic)
-                      : null,
-                ),
-              ),
-            if (_loadingMore)
-              const SliverToBoxAdapter(
-                child: Padding(
-                  padding: EdgeInsets.all(20),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: <Widget>[
-                      SizedBox.square(
-                        dimension: 22,
-                        child: CircularProgressIndicator(strokeWidth: 2.5),
-                      ),
-                      SizedBox(width: 12),
-                      Text('正在加载楼中楼回复…'),
-                    ],
-                  ),
-                ),
-              )
-            else if (_hasMore)
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: OutlinedButton(
-                    onPressed: _loading ? null : _loadMore,
-                    child: const Text('加载更多楼中楼回复'),
-                  ),
-                ),
-              ),
-            const SliverToBoxAdapter(child: SizedBox(height: 28)),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-String _commentTime(DateTime value) {
-  final local = value.toLocal();
-  final now = DateTime.now();
-  if (now.year == local.year &&
-      now.month == local.month &&
-      now.day == local.day) {
-    return '${local.hour.toString().padLeft(2, '0')}:${local.minute.toString().padLeft(2, '0')}';
-  }
-  return '${local.month}-${local.day}';
-}
-
-class _InteractionBar extends StatelessWidget {
-  const _InteractionBar({
-    required this.item,
-    required this.working,
-    required this.canLike,
-    required this.canFavorite,
-    required this.canComment,
-    required this.onLike,
-    required this.onFavorite,
-    required this.onComment,
-    this.onOfficialInteraction,
-  });
-
-  final FeedItem item;
-  final bool working;
-  final bool canLike;
-  final bool canFavorite;
-  final bool canComment;
-  final VoidCallback onLike;
-  final VoidCallback onFavorite;
-  final VoidCallback onComment;
-  final VoidCallback? onOfficialInteraction;
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      elevation: 10,
-      color: Theme.of(context).colorScheme.surface,
-      child: SafeArea(
-        top: false,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          child: Row(
-            children: <Widget>[
-              Expanded(
-                child: _ActionButton(
-                  icon: item.liked ? Icons.favorite : Icons.favorite_border,
-                  label: !canLike && onOfficialInteraction != null
-                      ? '网页点赞'
-                      : compactCount(item.stats.likes),
-                  selected: item.liked,
-                  tooltip: !canLike && onOfficialInteraction != null
-                      ? '在贴吧官方页面点赞'
-                      : '点赞',
-                  onPressed: !working
-                      ? canLike
-                            ? onLike
-                            : onOfficialInteraction
-                      : null,
-                ),
-              ),
-              Expanded(
-                child: _ActionButton(
-                  icon:
-                      (item.ref.source == SourceId.xhs
-                          ? item.favorited
-                          : item.localSaved)
-                      ? Icons.bookmark
-                      : Icons.bookmark_border,
-                  label: item.ref.source == SourceId.xhs ? '平台收藏' : '本地收藏',
-                  tooltip: item.ref.source == SourceId.xhs
-                      ? '收藏到小红书'
-                      : '保存到本机，不改变平台收藏',
-                  selected: item.ref.source == SourceId.xhs
-                      ? item.favorited
-                      : item.localSaved,
-                  onPressed: canFavorite && !working ? onFavorite : null,
-                ),
-              ),
-              Expanded(
-                child: _ActionButton(
-                  icon: Icons.chat_bubble_outline,
-                  label: !canComment && onOfficialInteraction != null
-                      ? '网页评论'
-                      : '评论',
-                  tooltip: !canComment && onOfficialInteraction != null
-                      ? '在贴吧官方页面发表评论或回复'
-                      : '评论',
-                  onPressed: !working
-                      ? canComment
-                            ? onComment
-                            : onOfficialInteraction
-                      : null,
-                ),
-              ),
-              if (working)
-                const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 10),
-                  child: SizedBox.square(
-                    dimension: 20,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _ActionButton extends StatelessWidget {
-  const _ActionButton({
-    required this.icon,
-    required this.label,
-    required this.onPressed,
-    this.selected = false,
-    this.tooltip,
-  });
-
-  final IconData icon;
-  final String label;
-  final VoidCallback? onPressed;
-  final bool selected;
-  final String? tooltip;
-
-  @override
-  Widget build(BuildContext context) {
-    final color = selected ? Theme.of(context).colorScheme.primary : null;
-    return Tooltip(
-      message: tooltip ?? '',
-      child: TextButton.icon(
-        onPressed: onPressed,
-        icon: Icon(icon, color: color),
-        label: Text(label, maxLines: 1, style: TextStyle(color: color)),
       ),
     );
   }
@@ -2965,321 +888,6 @@ class _DetailFailure extends StatelessWidget {
       message: error,
       actionLabel: '重新加载',
       onAction: onRetry,
-    );
-  }
-}
-
-class _TiebaInteractionScreen extends StatefulWidget {
-  const _TiebaInteractionScreen({required this.controller, required this.item});
-
-  final MixsocialController controller;
-  final FeedItem item;
-
-  @override
-  State<_TiebaInteractionScreen> createState() =>
-      _TiebaInteractionScreenState();
-}
-
-class _TiebaInteractionScreenState extends State<_TiebaInteractionScreen> {
-  WebViewController? _webController;
-  Object? _error;
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(_load());
-  }
-
-  Future<void> _load() async {
-    if (mounted) {
-      setState(() {
-        _webController = null;
-        _error = null;
-      });
-    }
-    try {
-      final controller = await widget.controller.tieba.interactionController(
-        widget.item.ref,
-      );
-      if (mounted) setState(() => _webController = controller);
-    } catch (error) {
-      if (mounted) setState(() => _error = error);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final controller = _webController;
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('贴吧官方页面互动'),
-        actions: <Widget>[
-          IconButton(
-            tooltip: '刷新网页',
-            onPressed: controller?.reload,
-            icon: const Icon(Icons.refresh_rounded),
-          ),
-        ],
-      ),
-      body: Column(
-        children: <Widget>[
-          MaterialBanner(
-            content: const Text('点赞、发表评论和回复由贴吧官方页面完成；应用内收藏仍保存在本机。'),
-            actions: <Widget>[
-              TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text('返回阅读'),
-              ),
-            ],
-          ),
-          Expanded(
-            child: _error != null
-                ? AppStateView(
-                    icon: Icons.public_off_rounded,
-                    title: '贴吧页面打开失败',
-                    message: safeSourceMessage(_error!),
-                    actionLabel: '重试',
-                    onAction: _load,
-                  )
-                : controller == null
-                ? const Center(child: CircularProgressIndicator())
-                : WebViewWidget(
-                    key: const Key('tieba-interaction-webview'),
-                    controller: controller,
-                  ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _VideoScreen extends StatefulWidget {
-  const _VideoScreen({
-    required this.controller,
-    required this.item,
-    required this.media,
-  });
-
-  final MixsocialController controller;
-  final FeedItem item;
-  final MediaItem media;
-
-  @override
-  State<_VideoScreen> createState() => _VideoScreenState();
-}
-
-class _VideoScreenState extends State<_VideoScreen> {
-  VideoPlayerController? _playerController;
-  bool _loading = true;
-  bool _webFallback = false;
-  Object? _error;
-
-  bool get _usesContentPage =>
-      _webFallback ||
-      (widget.media.url.isEmpty && widget.item.ref.source == SourceId.xhs);
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(_prepare());
-  }
-
-  @override
-  void dispose() {
-    unawaited(_playerController?.dispose());
-    super.dispose();
-  }
-
-  Future<void> _prepare() async {
-    try {
-      if (_usesContentPage) {
-        await widget.controller.xhs.openContentPage(widget.item.ref);
-      } else {
-        final playerController = await _initializeNativePlayer();
-        if (!mounted) {
-          await playerController.dispose();
-          return;
-        }
-        setState(() => _playerController = playerController);
-      }
-    } catch (error) {
-      if (widget.item.ref.source == SourceId.xhs && !_webFallback) {
-        try {
-          await widget.controller.xhs.openContentPage(widget.item.ref);
-          if (mounted) {
-            setState(() {
-              _webFallback = true;
-              _error = null;
-            });
-          }
-        } catch (fallbackError) {
-          if (mounted) setState(() => _error = fallbackError);
-        }
-      } else if (mounted) {
-        setState(() => _error = error);
-      }
-    } finally {
-      if (mounted) setState(() => _loading = false);
-    }
-  }
-
-  Future<VideoPlayerController> _initializeNativePlayer() async {
-    final preferred = mediaUri(widget.media.url, preferHttps: true);
-    final original = mediaUri(widget.media.url);
-    if (preferred == null) throw StateError('当前内容没有有效的可播放地址');
-    final attempts = <({Uri uri, Map<String, String> headers})>[
-      (
-        uri: preferred,
-        headers: mediaRequestHeaders(widget.item.ref.source, video: true),
-      ),
-      (uri: preferred, headers: const <String, String>{}),
-      if (original != null && original != preferred)
-        (
-          uri: original,
-          headers: mediaRequestHeaders(widget.item.ref.source, video: true),
-        ),
-    ];
-    Object? lastError;
-    for (final attempt in attempts) {
-      final playerController = VideoPlayerController.networkUrl(
-        attempt.uri,
-        httpHeaders: attempt.headers,
-      );
-      try {
-        await playerController.initialize();
-        await playerController.play();
-        return playerController;
-      } on Object catch (error) {
-        lastError = error;
-        await playerController.dispose();
-      }
-    }
-    throw StateError('视频播放器初始化失败：$lastError');
-  }
-
-  Future<void> _retry() async {
-    final previous = _playerController;
-    _playerController = null;
-    await previous?.dispose();
-    if (!mounted) return;
-    setState(() {
-      _loading = true;
-      _error = null;
-    });
-    await _prepare();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final player = _playerController;
-    final child = _usesContentPage
-        ? widget.controller.xhs.webView(key: const Key('xhs-content-webview'))
-        : player == null
-        ? const SizedBox.expand()
-        : _VideoPlayerSurface(controller: player);
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: AppBar(
-        foregroundColor: Colors.white,
-        backgroundColor: Colors.black,
-        title: const Text('视频'),
-      ),
-      body: Stack(
-        children: <Widget>[
-          Positioned.fill(child: child),
-          if (_loading) const Center(child: CircularProgressIndicator()),
-          if (_error != null)
-            Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Text(
-                      safeSourceMessage(_error!),
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(color: Colors.white),
-                    ),
-                    const SizedBox(height: 16),
-                    FilledButton.icon(
-                      onPressed: () => unawaited(_retry()),
-                      icon: const Icon(Icons.refresh),
-                      label: const Text('重试播放'),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
-class _VideoPlayerSurface extends StatelessWidget {
-  const _VideoPlayerSurface({required this.controller});
-
-  final VideoPlayerController controller;
-
-  @override
-  Widget build(BuildContext context) {
-    return ValueListenableBuilder<VideoPlayerValue>(
-      valueListenable: controller,
-      builder: (BuildContext context, VideoPlayerValue value, Widget? child) {
-        final ratio = value.aspectRatio > 0 ? value.aspectRatio : 16 / 9;
-        return Center(
-          child: AspectRatio(
-            aspectRatio: ratio,
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () => unawaited(
-                value.isPlaying ? controller.pause() : controller.play(),
-              ),
-              child: Stack(
-                fit: StackFit.expand,
-                children: <Widget>[
-                  VideoPlayer(controller),
-                  if (value.isBuffering)
-                    const Center(child: CircularProgressIndicator()),
-                  if (!value.isPlaying && !value.isBuffering)
-                    const Center(
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: Colors.black54,
-                          shape: BoxShape.circle,
-                        ),
-                        child: Padding(
-                          padding: EdgeInsets.all(12),
-                          child: Icon(
-                            Icons.play_arrow_rounded,
-                            color: Colors.white,
-                            size: 46,
-                          ),
-                        ),
-                      ),
-                    ),
-                  Positioned(
-                    left: 0,
-                    right: 0,
-                    bottom: 0,
-                    child: VideoProgressIndicator(
-                      controller,
-                      allowScrubbing: true,
-                      padding: const EdgeInsets.symmetric(vertical: 10),
-                      colors: const VideoProgressColors(
-                        playedColor: Colors.redAccent,
-                        bufferedColor: Colors.white38,
-                        backgroundColor: Colors.white24,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
-      },
     );
   }
 }

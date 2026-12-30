@@ -11,6 +11,8 @@ import 'library_organizer.dart';
 import 'models.dart';
 import 'reading_state_store.dart';
 import 'search_history.dart';
+import 'source_diagnostics.dart';
+import 'xhs_account_scripts.dart';
 
 class DeviceTransferImportResult {
   const DeviceTransferImportResult({
@@ -121,7 +123,7 @@ class DeviceTransferService {
       readingStates: reading,
       tiebaCredential: tiebaCredential,
       zhihuCredential: zhihuCredential,
-      xhsCookies: xhsCookies,
+      xhsCookies: hasXhsSession(xhsCookies) ? xhsCookies : const [],
     );
   }
 
@@ -191,33 +193,52 @@ class DeviceTransferService {
 
     final restoredAccounts = <String>[];
     final warnings = <String>[];
-    Future<void> restore(String label, Future<void> Function() action) async {
+    Future<void> restore(
+      SourceId id,
+      Future<void> Function() revoke,
+      Future<void> Function() action,
+    ) async {
+      // A new account can become writable only after the previous cache and
+      // relationships have been removed from persistent storage.
+      var cleaned = false;
       try {
+        await controller.accountChanged(id);
+        cleaned = true;
         await action();
-        restoredAccounts.add(label);
-      } catch (_) {
-        warnings.add('$label账号未能恢复，可稍后在“我的”中重新登录');
+        restoredAccounts.add(id.label);
+      } catch (error) {
+        sourceDiagnostics.record(id, '迁移后登录验证', error);
+        warnings.add('${id.label}账号未能恢复，请在“我的”中重新登录');
+        // The import normally revokes the old session before validation.
+        if (!cleaned) {
+          try {
+            await revoke();
+          } catch (failure) {
+            sourceDiagnostics.record(id, '清除旧账号凭据', failure);
+            warnings.add('${id.label}旧账号凭据未能清除，请手动退出登录');
+          }
+        }
       }
     }
 
-    if (checked.xhsCookies.isNotEmpty) {
-      await controller.accountChanged(SourceId.xhs);
+    if (hasXhsSession(checked.xhsCookies)) {
       await restore(
-        '小红书',
+        SourceId.xhs,
+        controller.xhs.revokeSession,
         () => controller.xhs.importCookiesFromTransfer(checked.xhsCookies),
       );
     }
     if (checked.tiebaCredential case final credential?) {
-      await controller.accountChanged(SourceId.tieba);
       await restore(
-        '贴吧',
+        SourceId.tieba,
+        controller.tieba.logout,
         () => controller.tieba.importCredentialFromTransfer(credential),
       );
     }
     if (checked.zhihuCredential case final credential?) {
-      await controller.accountChanged(SourceId.zhihu);
       await restore(
-        '知乎',
+        SourceId.zhihu,
+        controller.zhihu.logout,
         () => controller.zhihu.importCredentialFromTransfer(credential),
       );
     }
