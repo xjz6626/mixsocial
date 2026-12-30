@@ -3,6 +3,7 @@ package tui
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -19,6 +20,7 @@ import (
 	"github.com/xjz6626/mixsocial/internal/domain"
 	"github.com/xjz6626/mixsocial/internal/source"
 	"github.com/xjz6626/mixsocial/internal/source/demo"
+	"github.com/xjz6626/mixsocial/internal/source/xhs"
 )
 
 type authDemo struct {
@@ -200,10 +202,10 @@ func TestEmbeddedLoginFlow(t *testing.T) {
 	}
 	updated, poll := model.Update(command())
 	model = updated.(Model)
-	if model.mode != loginView || len(model.loginImage) == 0 || poll == nil {
+	if model.mode != loginView || model.loginQR == nil || model.loginFrame == "" || poll == nil {
 		t.Fatalf("login view was not opened: %+v", model)
 	}
-	updated, refresh := model.Update(loginStatusMsg{status: source.LoginStatus{LoggedIn: true, Username: "alice"}})
+	updated, refresh := model.Update(model.loginStatusCmd()())
 	model = updated.(Model)
 	if model.mode != listView || !strings.Contains(model.status, "alice") || refresh == nil {
 		t.Fatalf("successful login was not applied: %+v", model)
@@ -287,17 +289,17 @@ func TestLoginPressedDuringSourceSwitchIsQueuedForNewSource(t *testing.T) {
 	model.filterIndex = 1
 	model.busy = true
 
-	updated, _ := model.Update(tea.KeyMsg{Type: tea.KeyTab})
+	updated, load := model.Update(tea.KeyMsg{Type: tea.KeyTab})
 	model = updated.(Model)
-	if model.filterIndex != 2 || !model.reloadAfterBusy {
-		t.Fatalf("source switch was not queued: %+v", model)
+	if model.filterIndex != 2 || load == nil || !model.busy {
+		t.Fatalf("source switch was not dispatched: %+v", model)
 	}
 	updated, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'L'}})
 	model = updated.(Model)
 	if !model.loginAfterBusy {
 		t.Fatal("login was not queued while source was loading")
 	}
-	updated, command := model.Update(pageMsg{page: domain.Page{}})
+	updated, command := model.Update(load())
 	model = updated.(Model)
 	if command == nil || model.loginSource != domain.SourceXHS {
 		t.Fatalf("queued login target = %q, command nil = %v", model.loginSource, command == nil)
@@ -359,10 +361,14 @@ func TestDownloadAndRenderMediaPreview(t *testing.T) {
 	if err := png.Encode(&encoded, img); err != nil {
 		t.Fatal(err)
 	}
-	oldClient := http.DefaultClient
-	http.DefaultClient = &http.Client{Transport: mediaRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+	cache := newMediaCache()
+	cache.directory = ""
+	cache.transport = mediaRoundTripFunc(func(request *http.Request) (*http.Response, error) {
 		if request.Header.Get("Accept") == "" || request.Header.Get("User-Agent") == "" {
 			t.Error("media request is missing headers")
+		}
+		if got := request.Header.Get("Referer"); got != "https://www.xiaohongshu.com/" {
+			t.Errorf("media Referer = %q", got)
 		}
 		return &http.Response{
 			StatusCode: http.StatusOK,
@@ -370,10 +376,15 @@ func TestDownloadAndRenderMediaPreview(t *testing.T) {
 			Body:       io.NopCloser(bytes.NewReader(encoded.Bytes())),
 			Request:    request,
 		}, nil
-	})}
-	defer func() { http.DefaultClient = oldClient }()
+	})
 
-	loaded, err := downloadImage(context.Background(), "https://img.example/preview.png", "https://example.test/note")
+	model := New(source.NewMixed(), time.Second)
+	model.mediaCache = cache
+	ref := domain.Ref{Source: domain.SourceXHS, URL: "https://www.xiaohongshu.com/explore/n1?xsec_token=secret&other=value#fragment"}
+	const raw = "https://img.xhscdn.com/preview.png"
+	msg := model.loadMediaCmd(ref, raw, model.nativePreviewSpec(8))().(mediaLoadedMsg)
+	loaded, _ := cache.get(raw)
+	err := msg.err
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,5 +400,55 @@ func TestMergeListMediaAddsVideoCoverToDetailStream(t *testing.T) {
 	mergeListMedia(&detail, listItem)
 	if len(detail.Media) != 1 || detail.Media[0].PreviewURL != "https://img.example/cover.webp" || detail.Media[0].Duration != 9*time.Second {
 		t.Fatalf("video cover was not merged: %+v", detail.Media)
+	}
+}
+
+func TestSidecarStartupDoesNotBlockMixedFeedAndRetriesIndependently(t *testing.T) {
+	results := make(chan error, 2)
+	start := func(ctx context.Context) error {
+		select {
+		case err := <-results:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	client := &http.Client{Transport: mediaRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(
+			`{"success":true,"data":{"feeds":[{"id":"ready"}]}}`))}, nil
+	})}
+	provider := xhs.New(xhs.Config{Client: client, StartSidecar: start, StartupTimeout: 5 * time.Second})
+	mixed := source.NewMixed(demo.New(), provider)
+	defer mixed.Close()
+	model := New(mixed, time.Second)
+	model.resize(120, 40)
+	commands := model.Init()().(tea.BatchMsg)
+	updated, _ := model.Update(commands[0]())
+	model = updated.(Model)
+	if len(model.items) != 2 || model.busy || !strings.Contains(model.View(), "小红书(启动中)") {
+		t.Fatalf("pending startup blocked demo: %s", model.View())
+	}
+	results <- errors.New("browser failed")
+	updated, _ = model.Update(commands[1]())
+	model = updated.(Model)
+	if !strings.Contains(model.View(), "小红书(失败)") || !strings.Contains(model.View(), "browser failed") {
+		t.Fatalf("missing startup failure: %s", model.View())
+	}
+	updated, load := model.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
+	updated, _ = updated.Update(load())
+	updated, retry := updated.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	model = updated.(Model)
+	if retry == nil || model.busy || !strings.Contains(model.View(), "小红书(启动中)") {
+		t.Fatalf("retry blocked UI: %s", model.View())
+	}
+	results <- nil
+	updated, load = model.Update(retry())
+	if load == nil {
+		t.Fatal("retry did not reload selected source")
+	}
+	updated, _ = updated.Update(load())
+	model = updated.(Model)
+	if !strings.Contains(model.View(), "小红书(就绪)") || len(model.items) != 1 || model.items[0].Ref.ID != "ready" {
+		t.Fatalf("unexpected feed after retry: %s", model.View())
 	}
 }

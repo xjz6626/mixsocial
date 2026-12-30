@@ -38,6 +38,7 @@ type terminalImageConfig struct {
 }
 
 type nativeImagePreview struct {
+	id       uint32
 	transmit string
 	display  string
 	columns  int
@@ -145,7 +146,7 @@ func renderNativeImage(img image.Image, config terminalImageConfig, maxColumns, 
 
 	switch config.protocol {
 	case imageProtocolKitty:
-		return renderKittyImage(prepared, config, columns, rows, stableImageID(cacheKey))
+		return renderKittyImage(prepared, config, columns, rows, stableImageID(fmt.Sprintf("%s:%dx%d", cacheKey, columns, rows)))
 	case imageProtocolITerm2:
 		return renderITerm2Image(prepared, config, columns, rows)
 	case imageProtocolSixel:
@@ -190,7 +191,8 @@ func scaleTerminalImage(img image.Image, maxWidth, maxHeight int) image.Image {
 		width = max(1, bounds.Dx()*height/bounds.Dy())
 	}
 	destination := image.NewNRGBA(image.Rect(0, 0, width, height))
-	golangdraw.CatmullRom.Scale(destination, destination.Bounds(), img, bounds, golangdraw.Src, nil)
+	// Avoid a source-height float buffer for large media decodes.
+	golangdraw.ApproxBiLinear.Scale(destination, destination.Bounds(), img, bounds, golangdraw.Src, nil)
 	return destination
 }
 
@@ -242,7 +244,7 @@ func renderKittyImage(img image.Image, config terminalImageConfig, columns, rows
 			display.WriteByte('\n')
 		}
 	}
-	return nativeImagePreview{transmit: transmit.String(), display: display.String(), columns: columns, rows: rows}, nil
+	return nativeImagePreview{id: id, transmit: transmit.String(), display: display.String(), columns: columns, rows: rows}, nil
 }
 
 func renderITerm2Image(img image.Image, config terminalImageConfig, columns, rows int) (nativeImagePreview, error) {

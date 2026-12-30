@@ -13,7 +13,6 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -21,6 +20,7 @@ import (
 
 	qrcode "github.com/skip2/go-qrcode"
 
+	"github.com/xjz6626/mixsocial/internal/sessionfile"
 	"github.com/xjz6626/mixsocial/internal/source"
 )
 
@@ -102,22 +102,8 @@ func saveSession(path string, cookies map[string]string) error {
 	if strings.TrimSpace(path) == "" {
 		return nil
 	}
-	directory := filepath.Dir(path)
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return fmt.Errorf("创建知乎会话目录: %w", err)
-	}
-	if err := os.Chmod(directory, 0o700); err != nil {
-		return fmt.Errorf("设置知乎会话目录权限: %w", err)
-	}
-	data, err := json.MarshalIndent(sessionData{Cookies: cookies}, "", "  ")
-	if err != nil {
-		return fmt.Errorf("编码知乎会话: %w", err)
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	if err := sessionfile.Save(path, sessionData{Cookies: cookies}); err != nil {
 		return fmt.Errorf("保存知乎会话: %w", err)
-	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		return fmt.Errorf("设置知乎会话权限: %w", err)
 	}
 	return nil
 }
@@ -140,7 +126,11 @@ func (p *Provider) LoginWithCredential(ctx context.Context, credential string) (
 }
 
 func (p *Provider) LoginQRCode(ctx context.Context) (source.LoginChallenge, error) {
-	if hasRequiredCookies(p.api.cookieSnapshot()) {
+	cookies, err := p.api.cookieSnapshot()
+	if err != nil {
+		return source.LoginChallenge{}, err
+	}
+	if hasRequiredCookies(cookies) {
 		if status, err := p.LoginStatus(ctx); err == nil && status.LoggedIn {
 			return source.LoginChallenge{LoggedIn: true}, nil
 		}
@@ -203,7 +193,10 @@ func (p *Provider) LoginStatus(ctx context.Context) (source.LoginStatus, error) 
 	if login != nil {
 		return p.pollQRCode(ctx, login)
 	}
-	cookies := p.api.cookieSnapshot()
+	cookies, err := p.api.cookieSnapshot()
+	if err != nil {
+		return source.LoginStatus{}, err
+	}
 	if !hasRequiredCookies(cookies) {
 		return source.LoginStatus{}, nil
 	}

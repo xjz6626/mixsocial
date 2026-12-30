@@ -23,7 +23,7 @@ import (
 const (
 	legacyVersion       = "12.64.1.1"
 	defaultRecommendURL = "https://tiebac.baidu.com/c/f/excellent/personalized?cmd=309264"
-	defaultFRSURL       = "http://tiebac.baidu.com/c/f/frs/page?cmd=301001"
+	defaultFRSURL       = "https://tiebac.baidu.com/c/f/frs/page?cmd=301001"
 	defaultPBURL        = "https://tiebac.baidu.com/c/f/pb/page?cmd=302001"
 	defaultFloorURL     = "https://tiebac.baidu.com/c/f/pb/floor?cmd=302002&format=protobuf"
 )
@@ -226,22 +226,21 @@ func (p *Provider) feedForums(ctx context.Context, forums []string, cursor strin
 		err  error
 		name string
 	}
-	results := make(chan result, len(forums))
+	results := make([]result, len(forums))
 	var wg sync.WaitGroup
-	for _, forum := range forums {
+	for index, forum := range forums {
 		wg.Add(1)
 		go func(forum string) {
 			defer wg.Done()
 			page, err := p.searchForum(ctx, forum, cursor, sortType)
-			results <- result{page: page, err: err, name: forum}
+			results[index] = result{page: page, err: err, name: forum}
 		}(forum)
 	}
 	wg.Wait()
-	close(results)
 
 	var page domain.Page
 	var failures []string
-	for result := range results {
+	for _, result := range results {
 		if result.err != nil {
 			failures = append(failures, result.name+"吧: "+result.err.Error())
 			continue
@@ -616,6 +615,11 @@ func decodePostsResponse(body []byte, ref domain.Ref, pageNumber int) (domain.De
 		}
 		if author, ok := users[post.Author.ID]; ok {
 			post.Author = author
+		}
+		for index := range post.Replies {
+			if author, ok := users[post.Replies[index].Author.ID]; ok {
+				post.Replies[index].Author = author
+			}
 		}
 		if post.Floor == 1 {
 			applyMainPost(&detail, post, users)

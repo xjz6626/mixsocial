@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/xjz6626/mixsocial/internal/domain"
@@ -35,6 +36,16 @@ type Reader interface {
 	Feed(ctx context.Context, cursor string) (domain.Page, error)
 	Search(ctx context.Context, query, cursor string) (domain.Page, error)
 	Detail(ctx context.Context, ref domain.Ref) (domain.Detail, error)
+}
+
+var ErrStarting = errors.New("服务启动中")
+
+// StartupSource is optional. A non-nil channel closes when the current attempt
+// finishes. Once it finishes, a nil error means the source is ready.
+type StartupSource interface {
+	StartupStatus() (pending <-chan struct{}, err error)
+	// RetryStartup returns a completion channel only if it started a new attempt.
+	RetryStartup() <-chan struct{}
 }
 
 // Channel is a first-class home timeline. Search remains separate because it
@@ -104,3 +115,12 @@ type CredentialAuthenticator interface {
 	LoginStatus(ctx context.Context) (LoginStatus, error)
 	LoginWithCredential(ctx context.Context, credential string) (LoginStatus, error)
 }
+
+type prefetchKey struct{}
+
+// WithPrefetch marks speculative reads that can yield to interactive requests.
+func WithPrefetch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, prefetchKey{}, true)
+}
+
+func IsPrefetch(ctx context.Context) bool { return ctx.Value(prefetchKey{}) == true }

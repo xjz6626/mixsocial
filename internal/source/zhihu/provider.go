@@ -37,9 +37,11 @@ func New(config Config) *Provider {
 	if pageSize <= 0 {
 		pageSize = defaultPageSize
 	}
-	cookies, _ := loadSession(config.SessionPath)
+	cookies, err := loadSession(config.SessionPath)
+	api := newAPIClient(config.Client, config.Endpoints, cookies)
+	api.sessionErr = err
 	return &Provider{
-		api:         newAPIClient(config.Client, config.Endpoints, cookies),
+		api:         api,
 		sessionPath: config.SessionPath,
 		pageSize:    pageSize,
 	}

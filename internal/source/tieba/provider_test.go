@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xjz6626/mixsocial/internal/domain"
+	"github.com/xjz6626/mixsocial/internal/source"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -95,6 +96,9 @@ func TestForumRequestAndResponse(t *testing.T) {
 	response = appendBytes(response, 2, data)
 
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Scheme != "https" {
+			t.Errorf("insecure forum endpoint: %s", r.URL)
+		}
 		if r.Header.Get("x_bd_data_type") != "protobuf" {
 			t.Errorf("missing protobuf header")
 		}
@@ -118,7 +122,7 @@ func TestForumRequestAndResponse(t *testing.T) {
 		}, nil
 	})}
 
-	provider := New(Config{FRSURL: "http://tieba.test/frs", Client: client})
+	provider := New(Config{Client: client})
 	page, err := provider.searchForum(context.Background(), "golang", "2", 6)
 	if err != nil {
 		t.Fatal(err)
@@ -280,12 +284,14 @@ func TestDecodePostsResponseIncludesPaginationAndFloorReplies(t *testing.T) {
 
 	replyUser := appendUint(nil, 2, 84)
 	replyUser = appendString(replyUser, 4, "回复者")
+	subUser := appendUint(nil, 2, 126)
+	subUser = appendString(subUser, 4, "楼中楼用户")
 	subContent := appendString(nil, 2, "楼中楼")
 	sub := appendUint(nil, 1, 300)
 	sub = appendBytes(sub, 2, subContent)
 	sub = appendUint(sub, 3, 1700000200)
-	sub = appendUint(sub, 4, 84)
-	sub = appendBytes(sub, 7, replyUser)
+	// Real PbPage sub-posts often carry only author_id (field 4) and resolve via data.user_list (field 13).
+	sub = appendUint(sub, 4, 126)
 	subAgree := appendUint(nil, 1, 2)
 	sub = appendBytes(sub, 9, subAgree)
 	subContainer := appendBytes(nil, 2, sub)
@@ -313,6 +319,7 @@ func TestDecodePostsResponseIncludesPaginationAndFloorReplies(t *testing.T) {
 	data = appendBytes(data, 8, thread)
 	data = appendBytes(data, 13, user)
 	data = appendBytes(data, 13, replyUser)
+	data = appendBytes(data, 13, subUser)
 	response := appendBytes(nil, 2, data)
 
 	ref := domain.Ref{Source: domain.SourceTieba, ID: "12345", URL: "https://tieba.baidu.com/p/12345"}
@@ -330,7 +337,7 @@ func TestDecodePostsResponseIncludesPaginationAndFloorReplies(t *testing.T) {
 	if comment.Floor != 2 || comment.Likes != 9 || comment.ReplyCount != 3 || len(comment.Replies) != 1 {
 		t.Fatalf("unexpected floor: %+v", comment)
 	}
-	if comment.Replies[0].Body != "楼中楼" || comment.Replies[0].Likes != 2 || comment.Replies[0].Ref.ParentID != "200" {
+	if comment.Replies[0].Body != "楼中楼" || comment.Replies[0].Likes != 2 || comment.Replies[0].Ref.ParentID != "200" || comment.Replies[0].Author.Name != "楼中楼用户" {
 		t.Fatalf("unexpected sub-post: %+v", comment.Replies[0])
 	}
 }
@@ -436,5 +443,52 @@ func TestDecodeContentsUsesEmoticonLabelInsteadOfResourceName(t *testing.T) {
 	text, media := decodeContents([][]byte{emoticon})
 	if text != "#(滑稽)" || len(media) != 0 {
 		t.Fatalf("unexpected emoticon decoding: text=%q media=%+v", text, media)
+	}
+}
+
+func TestMixedFeedReachesNinthForum(t *testing.T) {
+	forums := []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"}
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		reader, err := r.MultipartReader()
+		if err != nil {
+			return nil, err
+		}
+		part, err := reader.NextPart()
+		if err != nil {
+			return nil, err
+		}
+		body, err := io.ReadAll(part)
+		if err != nil {
+			return nil, err
+		}
+		root, err := parseFields(body)
+		if err != nil {
+			return nil, err
+		}
+		fields, err := parseFields(firstBytes(root, 1))
+		if err != nil {
+			return nil, err
+		}
+		forum := firstString(fields, 1)
+		if firstUint(fields, 15) != 0 { // Page one omits field 15.
+			t.Errorf("advanced page before finishing forum batches")
+		}
+		thread := appendString(appendUint(nil, 1, uint64(forum[0])), 3, forum)
+		response := appendBytes(appendBytes(nil, 1, nil), 2, appendBytes(nil, 7, thread))
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(response)), Request: r}, nil
+	})}
+	mixed := source.NewMixed(New(Config{Client: client, Forums: forums}))
+	first, err := mixed.Feed(t.Context(), "", "")
+	if err != nil || len(first.Items) != 8 || !first.HasMore {
+		t.Fatalf("first %+v err=%v", first, err)
+	}
+	for i, item := range first.Items {
+		if item.Title != forums[i] {
+			t.Fatalf("forum %d = %s", i, item.Title)
+		}
+	}
+	last, err := mixed.Feed(t.Context(), "", first.NextCursor)
+	if err != nil || len(last.Items) != 1 || last.Items[0].Title != "i" || last.HasMore {
+		t.Fatalf("last %+v err=%v", last, err)
 	}
 }

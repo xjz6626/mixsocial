@@ -10,11 +10,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/xjz6626/mixsocial/internal/sessionfile"
 	"github.com/xjz6626/mixsocial/internal/source"
 )
 
@@ -232,39 +232,7 @@ func (p *Provider) setSession(session sessionData) error {
 }
 
 func saveSession(path string, session sessionData) error {
-	directory := filepath.Dir(path)
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return fmt.Errorf("创建贴吧会话目录: %w", err)
-	}
-	if err := os.Chmod(directory, 0o700); err != nil {
-		return fmt.Errorf("保护贴吧会话目录: %w", err)
-	}
-	encoded, err := json.MarshalIndent(session, "", "  ")
-	if err != nil {
-		return err
-	}
-	temporary, err := os.CreateTemp(directory, ".tieba-session-*")
-	if err != nil {
-		return fmt.Errorf("创建贴吧临时会话: %w", err)
-	}
-	temporaryPath := temporary.Name()
-	defer os.Remove(temporaryPath)
-	if err := temporary.Chmod(0o600); err != nil {
-		temporary.Close()
-		return fmt.Errorf("保护贴吧临时会话: %w", err)
-	}
-	if _, err := temporary.Write(encoded); err != nil {
-		temporary.Close()
-		return fmt.Errorf("写入贴吧会话: %w", err)
-	}
-	if err := temporary.Sync(); err != nil {
-		temporary.Close()
-		return fmt.Errorf("同步贴吧会话: %w", err)
-	}
-	if err := temporary.Close(); err != nil {
-		return fmt.Errorf("关闭贴吧会话: %w", err)
-	}
-	if err := os.Rename(temporaryPath, path); err != nil {
+	if err := sessionfile.Save(path, session); err != nil {
 		return fmt.Errorf("保存贴吧会话: %w", err)
 	}
 	return nil

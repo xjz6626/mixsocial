@@ -4,12 +4,12 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/xjz6626/mixsocial/internal/domain"
+	"github.com/xjz6626/mixsocial/internal/source"
 )
 
 const (
@@ -17,102 +17,81 @@ const (
 	mediaPrefetchConcurrency  = 3
 )
 
-type detailLoadResult struct {
-	detail domain.Detail
-	err    error
-}
-
-type detailLoadFlight struct {
-	done chan struct{}
-	detailLoadResult
-}
-
-type detailLoader struct {
-	mu         sync.Mutex
+type prefetchDetailMsg struct {
 	generation int
-	results    map[string]detailLoadResult
-	flights    map[string]*detailLoadFlight
+	item       domain.Item
+	detail     domain.Detail
+	err        error
 }
 
-func newDetailLoader() *detailLoader {
-	return &detailLoader{results: make(map[string]detailLoadResult), flights: make(map[string]*detailLoadFlight)}
+type mediaPrefetchTask struct {
+	generation int
+	ref        domain.Ref
+	url        string
+	spec       nativePreviewSpec
 }
 
-func (loader *detailLoader) reset(generation int) {
-	loader.mu.Lock()
-	loader.generation = generation
-	loader.results = make(map[string]detailLoadResult)
-	loader.mu.Unlock()
+type prefetchMediaMsg struct {
+	task mediaPrefetchTask
+	err  error
 }
 
-func (loader *detailLoader) load(ctx context.Context, generation int, key string, fetch func() (domain.Detail, error)) (domain.Detail, error) {
-	flightKey := fmt.Sprintf("%d\x00%s", generation, key)
-	loader.mu.Lock()
-	if result, ok := loader.results[flightKey]; ok {
-		loader.mu.Unlock()
-		return result.detail, result.err
-	}
-	if flight, ok := loader.flights[flightKey]; ok {
-		loader.mu.Unlock()
-		select {
-		case <-flight.done:
-			return flight.detail, flight.err
-		case <-ctx.Done():
-			return domain.Detail{}, ctx.Err()
-		}
-	}
-	flight := &detailLoadFlight{done: make(chan struct{})}
-	loader.flights[flightKey] = flight
-	loader.mu.Unlock()
+type prefetchState struct {
+	prefetchCtx         context.Context
+	cancelPrefetch      context.CancelFunc
+	prefetchGeneration  int
+	detailPrefetchQueue []domain.Item
 
-	detail, err := fetch()
-	loader.mu.Lock()
-	flight.detail, flight.err = detail, err
-	delete(loader.flights, flightKey)
-	if loader.generation == generation && err == nil {
-		loader.results[flightKey] = detailLoadResult{detail: detail, err: err}
-	}
-	close(flight.done)
-	loader.mu.Unlock()
-	return detail, err
+	detailPrefetchActive int
+	detailPrefetchTotal  int
+	detailPrefetchDone   int
+	detailPrefetchFailed int
+	mediaPrefetchQueue   []mediaPrefetchTask
+	mediaPrefetchKnown   map[string]bool
+	mediaPrefetchActive  int
+	mediaPrefetchTotal   int
+	mediaPrefetchDone    int
+	mediaPrefetchFailed  int
 }
 
 func refCacheKey(ref domain.Ref) string {
-	return strings.Join([]string{string(ref.Source), ref.ID, ref.ParentID, ref.Token}, "\x00")
+	return strings.Join([]string{string(ref.Source), ref.Kind, ref.ID, ref.ParentID, ref.Token}, "\x00")
 }
 
 func mediaTaskKey(task mediaPrefetchTask) string {
 	return fmt.Sprintf("%s\x00%d\x00%d\x00%d", task.url, task.spec.config.protocol, task.spec.columns, task.spec.rows)
 }
 
-func (m *Model) beginPagePrefetch(items []domain.Item) []tea.Cmd {
-	m.prefetchGeneration++
-	m.detailLoader.reset(m.prefetchGeneration)
-	m.detailCache = make(map[string]domain.Detail)
-	m.detailPrefetchQueue = nil
-	m.detailPrefetchQueued = make(map[string]bool)
-	m.detailPrefetching = make(map[string]bool)
-	m.detailPrefetchActive = 0
-	m.detailPrefetchTotal = 0
-	m.detailPrefetchDone = 0
-	m.detailPrefetchFailed = 0
-	m.mediaPrefetchQueue = nil
-	m.mediaPrefetchKnown = make(map[string]bool)
-	m.mediaPrefetchActive = 0
-	m.mediaPrefetchTotal = 0
-	m.mediaPrefetchDone = 0
-	m.mediaPrefetchFailed = 0
+// Outstanding slots belong to commands, not pages. A canceled command
+// releases its slot when its completion reaches Update, even if it is stale.
+func (m *Model) stopPrefetch() {
+	if m.cancelPrefetch != nil {
+		m.cancelPrefetch()
+	}
+	m.prefetchState = prefetchState{
+		prefetchGeneration:   m.prefetchGeneration + 1,
+		detailPrefetchActive: m.detailPrefetchActive,
+		mediaPrefetchActive:  m.mediaPrefetchActive,
+	}
+}
 
+func (m *Model) beginPagePrefetch(items []domain.Item) []tea.Cmd {
+	m.stopPrefetch()
+	m.prefetchCtx, m.cancelPrefetch = context.WithCancel(source.WithPrefetch(context.Background()))
+
+	m.mediaPrefetchKnown = make(map[string]bool)
 	for _, item := range items {
-		key := refCacheKey(item.Ref)
-		if item.Ref.Source == "" || item.Ref.ID == "" || m.detailPrefetchQueued[key] {
-			continue
-		}
-		m.detailPrefetchQueue = append(m.detailPrefetchQueue, item)
-		m.detailPrefetchQueued[key] = true
-		m.detailPrefetchTotal++
+		m.queueDetailPrefetch(item)
 	}
 	return m.startDetailPrefetches()
+}
+
+func (m *Model) queueDetailPrefetch(item domain.Item) {
+	if item.Ref.Source == "" || item.Ref.ID == "" {
+		return
+	}
+	m.detailPrefetchQueue = append(m.detailPrefetchQueue, item)
+	m.detailPrefetchTotal++
 }
 
 func (m *Model) startDetailPrefetches() []tea.Cmd {
@@ -120,9 +99,7 @@ func (m *Model) startDetailPrefetches() []tea.Cmd {
 	for m.detailPrefetchActive < detailPrefetchConcurrency && len(m.detailPrefetchQueue) > 0 {
 		item := m.detailPrefetchQueue[0]
 		m.detailPrefetchQueue = m.detailPrefetchQueue[1:]
-		key := refCacheKey(item.Ref)
-		delete(m.detailPrefetchQueued, key)
-		m.detailPrefetching[key] = true
+
 		m.detailPrefetchActive++
 		commands = append(commands, m.prefetchDetailCmd(m.prefetchGeneration, item))
 	}
@@ -131,33 +108,49 @@ func (m *Model) startDetailPrefetches() []tea.Cmd {
 
 func (m Model) prefetchDetailCmd(generation int, item domain.Item) tea.Cmd {
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), m.timeout)
+		ctx, cancel := context.WithTimeout(m.prefetchCtx, m.timeout)
 		defer cancel()
-		detail, err := m.detailLoader.load(ctx, generation, refCacheKey(item.Ref), func() (domain.Detail, error) {
-			loaded, loadErr := m.mixed.Detail(ctx, item.Ref)
-			if loadErr == nil {
-				mergeListMedia(&loaded, item)
-			}
-			return loaded, loadErr
-		})
+		detail, err := m.loadDetail(ctx, item)
 		return prefetchDetailMsg{generation: generation, item: item, detail: detail, err: err}
 	}
 }
 
-func (m *Model) removeQueuedDetail(key string) bool {
-	if !m.detailPrefetchQueued[key] {
-		return false
+func speculativeURL(media domain.Media) string {
+	if media.PreviewURL != "" {
+		return media.PreviewURL
 	}
-	for index, item := range m.detailPrefetchQueue {
-		if refCacheKey(item.Ref) != key {
-			continue
+	return effectivePreviewURL(media)
+}
+
+func (m Model) receivePrefetch(msg prefetchDetailMsg) (tea.Model, tea.Cmd) {
+	m.detailPrefetchActive--
+	var commands []tea.Cmd
+	if msg.generation == m.prefetchGeneration {
+		m.detailPrefetchDone++
+		if msg.err != nil {
+			m.detailPrefetchFailed++
+		} else {
+			m.cacheDetail(refCacheKey(msg.item.Ref), msg.detail)
+			m.enqueueDetailMedia(msg.detail)
+			commands = m.startMediaPrefetches()
 		}
-		m.detailPrefetchQueue = append(m.detailPrefetchQueue[:index], m.detailPrefetchQueue[index+1:]...)
-		delete(m.detailPrefetchQueued, key)
-		return true
+		m.updatePrefetchStatus()
 	}
-	delete(m.detailPrefetchQueued, key)
-	return false
+	commands = append(commands, m.startDetailPrefetches()...)
+	return m, tea.Batch(commands...)
+}
+
+func (m Model) receiveMediaPrefetch(msg prefetchMediaMsg) (tea.Model, tea.Cmd) {
+	m.mediaPrefetchActive--
+	if msg.task.generation == m.prefetchGeneration {
+		m.mediaPrefetchDone++
+		if msg.err != nil {
+			m.mediaPrefetchFailed++
+		}
+		m.updatePrefetchStatus()
+	}
+	commands := m.startMediaPrefetches()
+	return m, tea.Batch(commands...)
 }
 
 func (m *Model) enqueueDetailMedia(detail domain.Detail) {
@@ -170,7 +163,7 @@ func (m *Model) enqueueDetailMedia(detail domain.Detail) {
 		if count >= maxMediaPreviews {
 			return
 		}
-		rawURL := effectivePreviewURL(media)
+		rawURL := speculativeURL(media)
 		if rawURL == "" {
 			return
 		}
@@ -179,7 +172,6 @@ func (m *Model) enqueueDetailMedia(detail domain.Detail) {
 			generation: m.prefetchGeneration,
 			ref:        detail.Ref,
 			url:        rawURL,
-			referer:    detail.Ref.URL,
 			spec:       spec,
 		}
 		key := mediaTaskKey(task)
@@ -218,10 +210,10 @@ func (m *Model) startMediaPrefetches() []tea.Cmd {
 
 func (m Model) prefetchMediaCmd(task mediaPrefetchTask) tea.Cmd {
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), min(m.timeout, 20*time.Second))
+		ctx, cancel := context.WithTimeout(m.prefetchCtx, min(m.timeout, 20*time.Second))
 		defer cancel()
-		_, err := m.mediaCache.load(ctx, task.url, task.referer)
-		if err == nil {
+		_, err := m.mediaCache.load(ctx, task.url, task.ref.Source)
+		if err == nil && ctx.Err() == nil {
 			_, err = m.mediaCache.renderNative(task.url, task.spec)
 		}
 		return prefetchMediaMsg{task: task, err: err}

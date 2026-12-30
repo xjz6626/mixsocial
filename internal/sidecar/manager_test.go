@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -55,15 +54,34 @@ func TestManagerStartsAndStopsOwnedProcess(t *testing.T) {
 		t.Skip("shell helper is Unix-only")
 	}
 	directory := t.TempDir()
-	helper := filepath.Join(directory, "fake-sidecar")
-	if err := os.WriteFile(helper, []byte("#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile :; do sleep 1; done\n"), 0o755); err != nil {
+	if err := os.Chmod(directory, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	helper := filepath.Join(directory, "fake sidecar")
+	session := filepath.Join(directory, "session.json")
+	// Preserve the first inode to check its creation mode after Ensure's chmod.
+	const script = `#!/bin/sh
+set -e
+trap 'exit 0' TERM INT
+printf '[]' > "$COOKIES_PATH"
+mv "$COOKIES_PATH" "$COOKIES_PATH.first"
+printf '[]' > "$COOKIES_PATH"
+while :; do sleep 1; done
+`
+	if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	var healthChecks atomic.Int32
 	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
 		status := http.StatusServiceUnavailable
-		if healthChecks.Add(1) >= 2 {
+		if _, err := os.Stat(session + ".first"); err == nil {
+			info, err := os.Stat(session)
+			if err != nil {
+				return nil, err
+			}
+			if info.Mode().Perm() != 0o600 {
+				t.Errorf("recreated session before health check: %v", info.Mode())
+			}
 			status = http.StatusOK
 		}
 		return &http.Response{
@@ -75,7 +93,7 @@ func TestManagerStartsAndStopsOwnedProcess(t *testing.T) {
 	})}
 	manager, err := New(Config{
 		Endpoint: "http://127.0.0.1:18060", Binary: helper,
-		SessionPath: filepath.Join(directory, "session.json"),
+		SessionPath: session,
 		LogPath:     filepath.Join(directory, "sidecar.log"),
 		HTTPClient:  client,
 	})
@@ -95,5 +113,11 @@ func TestManagerStartsAndStopsOwnedProcess(t *testing.T) {
 	}
 	if manager.Owned() {
 		t.Fatal("manager still owns a process after Close")
+	}
+	if info, err := os.Stat(session + ".first"); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("session at creation = %v, err = %v", info, err)
+	}
+	if info, err := os.Stat(directory); err != nil || info.Mode().Perm() != 0o755 {
+		t.Fatalf("sidecar changed existing parent: %v, err = %v", info, err)
 	}
 }

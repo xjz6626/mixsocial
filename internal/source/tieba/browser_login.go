@@ -15,7 +15,6 @@ import (
 
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/launcher"
-	"github.com/go-rod/rod/lib/launcher/flags"
 	"github.com/go-rod/rod/lib/proto"
 
 	"github.com/xjz6626/mixsocial/internal/source"
@@ -42,7 +41,7 @@ func (p *Provider) LoginQRCode(ctx context.Context) (source.LoginChallenge, erro
 	}
 	p.closeBrowserLogin()
 
-	launch := launcher.New().Bin(browserPath).Headless(true).Set(flags.NoSandbox)
+	launch := launcher.New().Bin(browserPath).Headless(true).NoSandbox(false)
 	controlURL, err := launch.Launch()
 	if err != nil {
 		launch.Cleanup()

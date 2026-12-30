@@ -261,3 +261,128 @@ func TestManagedProviderDoesNotStartFeedBrowserBeforeLogin(t *testing.T) {
 		t.Fatalf("feed started %d sidecar requests before login", requests.Load())
 	}
 }
+
+func TestMutationRequiresInnerSuccess(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		data    any
+		wantErr string
+	}{
+		{"success", map[string]any{"success": true}, ""},
+		{"empty message", map[string]any{"success": false, "message": ""}, "未确认操作成功"},
+		{"rejected", map[string]any{"success": false, "message": "denied"}, "denied"},
+		{"missing success", map[string]any{}, "未确认操作成功"},
+		{"null", nil, "未确认操作成功"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return jsonResponse(t, r, map[string]any{"success": true, "data": test.data})
+			})}
+			err := New(Config{Client: client}).Like(t.Context(), domain.Ref{ID: "n1"}, true)
+			if test.wantErr == "" && err != nil || test.wantErr != "" && (err == nil || !strings.Contains(err.Error(), test.wantErr)) {
+				t.Fatalf("Like error = %v, want %q", err, test.wantErr)
+			}
+		})
+	}
+}
+
+func TestCloseCancelsAndJoinsStartup(t *testing.T) {
+	var attempts atomic.Int32
+	provider := New(Config{
+		StartupTimeout: time.Hour,
+		StartSidecar: func(ctx context.Context) error {
+			attempts.Add(1)
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	})
+	pending, err := provider.StartupStatus()
+	if pending == nil || err != nil {
+		t.Fatalf("expected pending startup, got %v, %v", pending, err)
+	}
+	provider.RetryStartup()
+	if _, err := provider.LoginQRCode(t.Context()); err != source.ErrStarting {
+		t.Fatalf("login during startup = %v", err)
+	}
+	if err := provider.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-pending:
+	default:
+		t.Fatal("Close returned before startup finished")
+	}
+	provider.RetryStartup()
+	if pending, err := provider.StartupStatus(); pending != nil || err != context.Canceled || attempts.Load() != 1 {
+		t.Fatalf("after close: pending = %v, err = %v, attempts = %d", pending, err, attempts.Load())
+	}
+}
+
+func TestForegroundPreemptsSpeculativeRequest(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	canceled := make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if source.IsPrefetch(r.Context()) {
+			close(started)
+			<-r.Context().Done()
+			close(canceled)
+			<-release
+			return nil, r.Context().Err()
+		}
+		return jsonResponse(t, r, map[string]any{"success": true, "data": map[string]any{"feeds": []any{}}})
+	})}
+	p := New(Config{Client: client})
+	done := make(chan error, 1)
+	go func() { _, err := p.Feed(source.WithPrefetch(ctx), ""); done <- err }()
+	defer func() { close(release); cancel(); <-done }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if _, err := p.Feed(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	// A slow transport cleanup cannot hold up the interactive lane.
+	select {
+	case <-canceled:
+	case <-ctx.Done():
+		t.Fatal("background read was not preempted")
+	}
+}
+
+func TestCDNMediaURLs(t *testing.T) {
+	const full = "http://sns-webpic-qc.xhscdn.com/image%2Ffull?sig=a%2Bb&size=1"
+	const thumb = "http://img.xiaohongshu.com/preview"
+	const wantFull = "https://sns-webpic-qc.xhscdn.com/image%2Ffull?sig=a%2Bb&size=1"
+	const wantThumb = "https://img.xiaohongshu.com/preview"
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		return jsonResponse(t, request, map[string]any{
+			"success": true,
+			"data": map[string]any{"data": map[string]any{"note": map[string]any{
+				"imageList": []detailImage{{URLDefault: full, URLPre: thumb}, {URLPre: thumb}},
+			}}},
+		})
+	})}
+	detail, err := New(Config{Client: client}).Detail(t.Context(), domain.Ref{Source: domain.SourceXHS, ID: "note"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(detail.Media) != 2 || detail.Media[0].URL != wantFull || detail.Media[0].PreviewURL != wantThumb ||
+		detail.Media[1].URL != wantThumb || detail.Media[1].PreviewURL != wantThumb {
+		t.Fatalf("detail images = %+v", detail.Media)
+	}
+	image := mapFeed(feed{NoteCard: noteCard{Cover: cover{URLDefault: full, URLPre: thumb}}})
+	video := mapFeed(feed{NoteCard: noteCard{Type: "video", Cover: cover{URL: thumb}}})
+	if image.Media[0].URL != wantFull || image.Media[0].PreviewURL != wantThumb || video.Media[0].PreviewURL != wantThumb {
+		t.Fatalf("covers = %+v, %+v", image.Media, video.Media)
+	}
+	for _, raw := range []string{wantFull, "http://evilxhscdn.com/a", "http://xhscdn.com.example/a", "http://user@img.xhscdn.com/a", "http://%zz"} {
+		if got := mediaURL(raw); got != raw {
+			t.Errorf("mediaURL(%q) = %q", raw, got)
+		}
+	}
+}

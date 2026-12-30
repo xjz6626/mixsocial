@@ -22,6 +22,10 @@ import (
 )
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	var (
 		demoMode      = flag.Bool("demo", false, "use offline demo data only")
 		useTieba      = flag.Bool("tieba", true, "enable Baidu Tieba")
@@ -32,7 +36,7 @@ func main() {
 		zhihuSession  = flag.String("zhihu-session", os.Getenv("MIXSOCIAL_ZHIHU_SESSION"), "Zhihu session file (user config directory by default)")
 		browserPath   = flag.String("browser", os.Getenv("MIXSOCIAL_BROWSER"), "Chromium path for embedded login (auto-detected by default)")
 		xhsURL        = flag.String("xhs-endpoint", envOr("MIXSOCIAL_XHS_ENDPOINT", "http://127.0.0.1:18060"), "xiaohongshu-mcp HTTP endpoint")
-		xhsToken      = flag.String("xhs-token", os.Getenv("MIXSOCIAL_XHS_TOKEN"), "optional sidecar bearer token")
+		xhsToken      = registerToken(flag.CommandLine)
 		xhsManaged    = flag.Bool("xhs-managed", true, "automatically start and stop the Xiaohongshu sidecar")
 		xhsBinary     = flag.String("xhs-sidecar", os.Getenv("MIXSOCIAL_XHS_SIDECAR"), "path to xiaohongshu-mcp (auto-detected by default)")
 		xhsStartup    = flag.Duration("xhs-startup-timeout", 15*time.Minute, "maximum time for first sidecar/browser startup")
@@ -40,6 +44,7 @@ func main() {
 		timeout       = flag.Duration("timeout", 45*time.Second, "request timeout")
 	)
 	flag.Parse()
+	token := xhsToken()
 
 	var readers []source.Reader
 	var managedSidecar *sidecar.Manager
@@ -61,40 +66,25 @@ func main() {
 			}))
 		}
 		if *useXHS {
+			sessionPath, logPath, err := xhsPaths()
+			config := xhs.Config{
+				Client: client, Endpoint: *xhsURL, Token: token, SessionPath: sessionPath,
+				GuardSession: *xhsManaged, StartupTimeout: *xhsStartup,
+			}
 			if *xhsManaged {
-				sessionPath, logPath, managerErr := xhsPaths()
-				if managerErr != nil {
-					fmt.Fprintf(os.Stderr, "mixsocial: resolve Xiaohongshu session path: %v\n", managerErr)
-				} else {
-					managedSidecar, managerErr = sidecar.New(sidecar.Config{
-						Endpoint: *xhsURL, Binary: *xhsBinary, Token: *xhsToken,
+				if err == nil {
+					managedSidecar, err = sidecar.New(sidecar.Config{
+						Endpoint: *xhsURL, Binary: *xhsBinary, Token: token,
 						SessionPath: sessionPath, LogPath: logPath,
 					})
-					if managerErr != nil {
-						fmt.Fprintf(os.Stderr, "mixsocial: configure Xiaohongshu sidecar: %v\n", managerErr)
-						managedSidecar = nil
-					} else {
-						fmt.Fprintf(os.Stderr, "mixsocial: preparing Xiaohongshu sidecar (first run may download a browser; log: %s)\n", logPath)
-						startupContext, cancel := context.WithTimeout(context.Background(), *xhsStartup)
-						managerErr = managedSidecar.Ensure(startupContext)
-						cancel()
-						if managerErr != nil {
-							fmt.Fprintf(os.Stderr, "mixsocial: %v\n", managerErr)
-						} else if managedSidecar.Owned() {
-							fmt.Fprintln(os.Stderr, "mixsocial: Xiaohongshu sidecar is ready and managed by this process")
-						} else {
-							fmt.Fprintln(os.Stderr, "mixsocial: using the Xiaohongshu sidecar already running at "+*xhsURL)
-						}
-					}
+				}
+				if err != nil {
+					config.StartSidecar = func(context.Context) error { return err }
+				} else {
+					config.StartSidecar = managedSidecar.Ensure
 				}
 			}
-			xhsSessionPath, _, pathErr := xhsPaths()
-			if pathErr != nil {
-				xhsSessionPath = ""
-			}
-			readers = append(readers, xhs.New(xhs.Config{
-				Client: client, Endpoint: *xhsURL, Token: *xhsToken, SessionPath: xhsSessionPath, GuardSession: *xhsManaged,
-			}))
+			readers = append(readers, xhs.New(config))
 		}
 		if *useZhihu {
 			sessionPath := strings.TrimSpace(*zhihuSession)
@@ -110,26 +100,47 @@ func main() {
 	}
 	if len(readers) == 0 {
 		fmt.Fprintln(os.Stderr, "mixsocial: no sources enabled")
-		os.Exit(2)
+		return 2
 	}
-	if managedSidecar != nil {
-		defer managedSidecar.Close()
-	}
-
 	mixed := source.NewMixed(readers...)
-	defer mixed.Close()
+	defer func() {
+		// Join any outstanding Ensure call before stopping the owned process.
+		if err := mixed.Close(); err != nil {
+			fmt.Fprintln(os.Stderr, "mixsocial:", err)
+		}
+		if managedSidecar != nil {
+			if err := managedSidecar.Close(); err != nil {
+				fmt.Fprintln(os.Stderr, "mixsocial:", err)
+			}
+		}
+	}()
 	model := tui.New(mixed, *timeout)
 	if err := model.SetImageProtocol(*imageProtocol); err != nil {
 		fmt.Fprintln(os.Stderr, "mixsocial:", err)
-		os.Exit(2)
+		return 2
 	}
-	program := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion())
+	program := tea.NewProgram(model, tea.WithOutput(model.TerminalOutput(os.Stdout)), tea.WithAltScreen(), tea.WithMouseCellMotion())
 	if _, err := program.Run(); err != nil {
-		if managedSidecar != nil {
-			_ = managedSidecar.Close()
-		}
 		fmt.Fprintf(os.Stderr, "mixsocial: %v\n", err)
-		os.Exit(1)
+		return 1
+	}
+	return 0
+}
+
+// Resolve the environment only after parsing so flag usage has no secret default.
+func registerToken(flags *flag.FlagSet) func() string {
+	token := flags.String("xhs-token", "", "optional sidecar bearer token (MIXSOCIAL_XHS_TOKEN)")
+	return func() string {
+		supplied := false
+		flags.Visit(func(f *flag.Flag) {
+			if f.Name == "xhs-token" {
+				supplied = true
+			}
+		})
+		if supplied {
+			return *token
+		}
+		return os.Getenv("MIXSOCIAL_XHS_TOKEN")
 	}
 }
 

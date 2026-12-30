@@ -4,14 +4,19 @@ import (
 	"container/list"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"image"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/xjz6626/mixsocial/internal/domain"
 )
 
 const (
@@ -44,6 +49,7 @@ type mediaLoadFlight struct {
 }
 
 type mediaCache struct {
+	transport  http.RoundTripper
 	mu         sync.Mutex
 	entries    map[string]*cachedMedia
 	lru        list.List
@@ -56,8 +62,9 @@ type mediaCache struct {
 
 func newMediaCache() *mediaCache {
 	cache := &mediaCache{
-		entries: make(map[string]*cachedMedia),
-		flights: make(map[string]*mediaLoadFlight),
+		transport: mediaTransport,
+		entries:   make(map[string]*cachedMedia),
+		flights:   make(map[string]*mediaLoadFlight),
 	}
 	if directory, err := os.UserCacheDir(); err == nil && directory != "" {
 		cache.directory = filepath.Join(directory, "mixsocial", "media", mediaDiskVersion)
@@ -66,68 +73,76 @@ func newMediaCache() *mediaCache {
 }
 
 func (c *mediaCache) get(rawURL string) (image.Image, bool) {
-	if c == nil {
-		return nil, false
-	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	entry, ok := c.entries[rawURL]
-	if !ok || entry.image == nil {
+	if !ok {
 		return nil, false
 	}
 	c.lru.MoveToFront(entry.lruElement)
 	return entry.image, true
 }
 
-func (c *mediaCache) load(ctx context.Context, rawURL, referer string) (image.Image, error) {
-	if imageValue, ok := c.get(rawURL); ok {
-		return imageValue, nil
+func (c *mediaCache) load(ctx context.Context, rawURL string, id domain.SourceID) (image.Image, error) {
+	policy := mediaPolicies[id]
+	u, err := url.Parse(rawURL)
+	if err != nil || !policy.allows(u) {
+		return nil, fmt.Errorf("不支持的媒体地址")
 	}
-
-	c.mu.Lock()
-	if flight, ok := c.flights[rawURL]; ok {
-		c.mu.Unlock()
-		select {
-		case <-flight.done:
-			return flight.image, flight.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
+		c.mu.Lock()
+		if entry := c.entries[rawURL]; entry != nil {
+			c.lru.MoveToFront(entry.lruElement)
+			c.mu.Unlock()
+			return entry.image, nil
+		}
+		if flight := c.flights[rawURL]; flight != nil {
+			c.mu.Unlock()
+			select {
+			case <-flight.done:
+				// The speculative owner can be canceled while a new view is joining.
+				if errors.Is(flight.err, context.Canceled) || errors.Is(flight.err, context.DeadlineExceeded) {
+					continue
+				}
+				return flight.image, flight.err
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		flight := &mediaLoadFlight{done: make(chan struct{})}
+		c.flights[rawURL] = flight
+		c.mu.Unlock()
+		img, err := c.loadUncached(ctx, rawURL, policy)
+		c.mu.Lock()
+		if err == nil {
+			c.putLocked(rawURL, img)
+		}
+		flight.image, flight.err = img, err
+		delete(c.flights, rawURL)
+		close(flight.done)
+		c.mu.Unlock()
+		return img, err
 	}
-	flight := &mediaLoadFlight{done: make(chan struct{})}
-	c.flights[rawURL] = flight
-	c.mu.Unlock()
-
-	imageValue, err := c.loadUncached(ctx, rawURL, referer)
-	if err == nil {
-		// Keep enough source pixels for HiDPI native-image placements. The raw
-		// response remains on disk, while the bounded decoded copy participates
-		// in the memory LRU.
-		imageValue = scaleTerminalImage(imageValue, mediaDecodeSize, mediaDecodeSize)
-		c.put(rawURL, imageValue)
-	}
-
-	c.mu.Lock()
-	flight.image, flight.err = imageValue, err
-	delete(c.flights, rawURL)
-	close(flight.done)
-	c.mu.Unlock()
-	return imageValue, err
 }
 
-func (c *mediaCache) loadUncached(ctx context.Context, rawURL, referer string) (image.Image, error) {
+func (c *mediaCache) loadUncached(ctx context.Context, rawURL string, policy mediaPolicy) (image.Image, error) {
 	if encoded, ok := c.readDisk(rawURL); ok {
-		imageValue, err := decodeImageBytes(encoded)
+		imageValue, err := decodeImageBytes(ctx, encoded)
 		if err == nil {
 			return imageValue, nil
 		}
-		_ = os.Remove(c.diskPath(rawURL))
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 	}
-	encoded, err := fetchImageBytes(ctx, rawURL, referer)
+	encoded, err := c.fetchImageBytes(ctx, rawURL, policy)
 	if err != nil {
 		return nil, err
 	}
-	imageValue, err := decodeImageBytes(encoded)
+	imageValue, err := decodeImageBytes(ctx, encoded)
 	if err != nil {
 		return nil, err
 	}
@@ -136,32 +151,26 @@ func (c *mediaCache) loadUncached(ctx context.Context, rawURL, referer string) (
 }
 
 func (c *mediaCache) put(rawURL string, imageValue image.Image) {
-	if c == nil || imageValue == nil {
-		return
-	}
-	cost := imageMemoryCost(imageValue)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if existing, ok := c.entries[rawURL]; ok {
-		c.bytes -= existing.bytes
-		existing.image = imageValue
-		existing.bytes = cost
-		existing.renders = make(map[nativePreviewSpec]nativeImagePreview)
-		c.bytes += cost
-		c.lru.MoveToFront(existing.lruElement)
-	} else {
-		entry := &cachedMedia{url: rawURL, image: imageValue, bytes: cost, renders: make(map[nativePreviewSpec]nativeImagePreview)}
-		entry.lruElement = c.lru.PushFront(entry)
-		c.entries[rawURL] = entry
-		c.bytes += cost
+	c.putLocked(rawURL, imageValue)
+}
+
+// c.mu protects membership, LRU and accounting. Readers retain an immutable
+// image snapshot after unlocking. Only renderMu protects its render map.
+func (c *mediaCache) putLocked(rawURL string, imageValue image.Image) {
+	if old := c.entries[rawURL]; old != nil {
+		c.bytes -= old.bytes
+		c.lru.Remove(old.lruElement)
 	}
+	entry := &cachedMedia{url: rawURL, image: imageValue, bytes: imageMemoryCost(imageValue), renders: make(map[nativePreviewSpec]nativeImagePreview)}
+	entry.lruElement = c.lru.PushFront(entry)
+	c.entries[rawURL] = entry
+	c.bytes += entry.bytes
 	c.evictLocked()
 }
 
 func (c *mediaCache) native(rawURL string, spec nativePreviewSpec) (nativeImagePreview, bool) {
-	if c == nil {
-		return nativeImagePreview{}, false
-	}
 	c.mu.Lock()
 	entry, ok := c.entries[rawURL]
 	if ok {
@@ -184,7 +193,7 @@ func (c *mediaCache) renderNative(rawURL string, spec nativePreviewSpec) (native
 		c.lru.MoveToFront(entry.lruElement)
 	}
 	c.mu.Unlock()
-	if !ok || entry.image == nil {
+	if !ok {
 		return nativeImagePreview{}, fmt.Errorf("media is not cached")
 	}
 
@@ -236,7 +245,12 @@ func (c *mediaCache) evictLocked() {
 
 func imageMemoryCost(imageValue image.Image) int64 {
 	bounds := imageValue.Bounds()
-	return int64(bounds.Dx()) * int64(bounds.Dy()) * 4
+	size := int64(bounds.Dx()) * int64(bounds.Dy())
+	switch imageValue.(type) {
+	case *image.NRGBA64, *image.RGBA64:
+		return size * 8
+	}
+	return size * 4
 }
 
 func (c *mediaCache) diskPath(rawURL string) string {

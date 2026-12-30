@@ -123,7 +123,22 @@ echo "Building $program_name..."
 )
 
 echo "Building the bundled Xiaohongshu sidecar..."
-sidecar_module_dir="$("$go_bin" list -m -f '{{.Dir}}' "$sidecar_module@$sidecar_version")"
+sidecar_source_dir="$build_dir/xiaohongshu-mcp-src"
+mkdir -p -- "$sidecar_source_dir"
+# Verify the pin in isolation before copying and patching the module source.
+sidecar_module_dir="$(
+	set -e
+	cd -- "$sidecar_source_dir"
+	export GOWORK=off
+	printf 'module mixsocial.local/install\n\ngo 1.24.2\n\nrequire %s %s\n' "$sidecar_module" "$sidecar_version" >go.mod
+	cat >go.sum <<EOF
+$sidecar_module $sidecar_version h1:/8nUUtKLAF7WKr9U3UyH/ZN+hgpwl26y0kIi4i+M17Q=
+$sidecar_module $sidecar_version/go.mod h1:EMSXyNpMLMU+eomdOf5SQ0wrF+JzHxBhS3v/0zuUdIM=
+EOF
+	"$go_bin" mod download "$sidecar_module"
+	"$go_bin" mod verify >&2
+	"$go_bin" list -m -f '{{.Dir}}' "$sidecar_module"
+)"
 if [[ -z "$sidecar_module_dir" || ! -d "$sidecar_module_dir" ]]; then
 	echo "install.sh: unable to locate downloaded sidecar source" >&2
 	exit 1
@@ -132,8 +147,6 @@ if [[ ! -f "$sidecar_patch" ]]; then
 	echo "install.sh: missing sidecar login patch: $sidecar_patch" >&2
 	exit 1
 fi
-sidecar_source_dir="$build_dir/xiaohongshu-mcp-src"
-mkdir -p -- "$sidecar_source_dir"
 cp -- "$sidecar_module_dir"/*.go "$sidecar_module_dir/go.mod" "$sidecar_module_dir/go.sum" "$sidecar_source_dir/"
 for source_part in browser configs cookies errors humanize pkg xiaohongshu; do
 	cp -R -- "$sidecar_module_dir/$source_part" "$sidecar_source_dir/$source_part"

@@ -196,7 +196,10 @@ func TestCookieLoginAndMutations(t *testing.T) {
 	}))
 	defer server.Close()
 
-	sessionPath := filepath.Join(t.TempDir(), "state", "zhihu-session.json")
+	sessionPath := filepath.Join(t.TempDir(), "zhihu-session.json")
+	if err := os.WriteFile(sessionPath, []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	provider := New(Config{Client: server.Client(), SessionPath: sessionPath, Endpoints: testEndpoints(server.URL)})
 	status, err := provider.LoginWithCredential(context.Background(), "z_c0=zc; _xsrf=xs; d_c0=dc")
 	if err != nil || !status.LoggedIn || status.Username != "测试用户" {
@@ -274,5 +277,37 @@ func writeTestJSON(t *testing.T, writer http.ResponseWriter, value any) {
 	writer.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(writer).Encode(value); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSessionLoadErrors(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "session.json")
+	p := New(Config{SessionPath: path})
+	if status, err := p.LoginStatus(t.Context()); err != nil || status.LoggedIn {
+		t.Fatalf("missing session: status = %+v, err = %v", status, err)
+	}
+	for _, test := range []struct{ name, path, contents, want string }{
+		{"unreadable", dir, "", "读取知乎会话"},
+		{"malformed", path, "{", "解析知乎会话"},
+		{"incomplete", path, `{"cookies":{"z_c0":"value"}}`, "知乎会话缺少"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if test.contents != "" {
+				if err := os.WriteFile(test.path, []byte(test.contents), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			p := New(Config{SessionPath: test.path, Endpoints: testEndpoints("http://127.0.0.1:0")})
+			if _, err := p.LoginStatus(t.Context()); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("LoginStatus error = %v, want %s", err, test.want)
+			}
+			if _, err := p.LoginQRCode(t.Context()); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("LoginQRCode error = %v, want %s", err, test.want)
+			}
+			if _, err := p.Feed(t.Context(), ""); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("Feed error = %v, want %s", err, test.want)
+			}
+		})
 	}
 }

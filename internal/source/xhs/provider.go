@@ -22,11 +22,13 @@ import (
 )
 
 type Config struct {
-	Endpoint     string
-	Token        string
-	Client       *http.Client
-	SessionPath  string
-	GuardSession bool
+	Endpoint       string
+	Token          string
+	Client         *http.Client
+	SessionPath    string
+	GuardSession   bool
+	StartSidecar   func(context.Context) error
+	StartupTimeout time.Duration
 }
 
 type Provider struct {
@@ -35,7 +37,14 @@ type Provider struct {
 	client       *http.Client
 	sessionPath  string
 	guardSession bool
-	requestGate  chan struct{}
+	requestGate  requestGate
+
+	startupMu      sync.Mutex
+	startSidecar   func(context.Context) error
+	startupTimeout time.Duration
+	startupDone    chan struct{}
+	startupCancel  context.CancelFunc
+	startupErr     error
 
 	loginMu       sync.Mutex
 	loginWaiting  bool
@@ -52,10 +61,62 @@ func New(config Config) *Provider {
 	if client == nil {
 		client = &http.Client{Timeout: 45 * time.Second}
 	}
-	return &Provider{
+	p := &Provider{
 		endpoint: endpoint, token: config.Token, client: client, sessionPath: config.SessionPath,
-		guardSession: config.GuardSession, requestGate: make(chan struct{}, 1),
+		guardSession: config.GuardSession, requestGate: newRequestGate(),
+		startSidecar: config.StartSidecar, startupTimeout: config.StartupTimeout,
 	}
+	if p.startSidecar != nil {
+		p.startLocked()
+	}
+	return p
+}
+
+func (p *Provider) startLocked() {
+	ctx, cancel := context.WithTimeout(context.Background(), p.startupTimeout)
+	p.startupCancel = cancel
+	p.startupDone = make(chan struct{})
+	p.startupErr = nil
+	start := p.startSidecar
+	go func() {
+		err := start(ctx)
+		cancel()
+		p.startupMu.Lock()
+		defer p.startupMu.Unlock()
+		p.startupErr = err
+		close(p.startupDone)
+		p.startupDone = nil
+	}()
+}
+
+func (p *Provider) StartupStatus() (<-chan struct{}, error) {
+	p.startupMu.Lock()
+	defer p.startupMu.Unlock()
+	return p.startupDone, p.startupErr
+}
+
+func (p *Provider) RetryStartup() <-chan struct{} {
+	p.startupMu.Lock()
+	defer p.startupMu.Unlock()
+	if p.startSidecar == nil || p.startupErr == nil {
+		return nil
+	}
+	p.startLocked()
+	return p.startupDone
+}
+
+func (p *Provider) Close() error {
+	p.startupMu.Lock()
+	p.startSidecar = nil
+	done := p.startupDone
+	if done != nil {
+		p.startupCancel()
+	}
+	p.startupMu.Unlock()
+	if done != nil {
+		<-done
+	}
+	return nil
 }
 
 func (*Provider) ID() domain.SourceID { return domain.SourceXHS }
@@ -280,9 +341,9 @@ func (p *Provider) Detail(ctx context.Context, ref domain.Ref) (domain.Detail, e
 	item.PublishedAt = xhsTime(note.Time)
 	item.Ref = ref
 	for _, image := range note.ImageList {
-		imageURL := firstNonEmpty(image.URLDefault, image.URLPre)
+		imageURL := mediaURL(image.URLDefault, image.URLPre)
 		if imageURL != "" {
-			item.Media = append(item.Media, domain.Media{Kind: "image", URL: imageURL, PreviewURL: imageURL, Width: image.Width, Height: image.Height})
+			item.Media = append(item.Media, domain.Media{Kind: "image", URL: imageURL, PreviewURL: mediaURL(image.URLPre, imageURL), Width: image.Width, Height: image.Height})
 		}
 	}
 	if stream, ok := selectVideoStream(note.Video); ok {
@@ -291,7 +352,7 @@ func (p *Provider) Detail(ctx context.Context, ref domain.Ref) (domain.Detail, e
 			duration = time.Duration(note.Video.Capa.Duration) * time.Second
 		}
 		item.Media = append(item.Media, domain.Media{
-			Kind: "video", URL: stream.MasterURL, Format: firstNonEmpty(stream.StreamDesc, stream.QualityType, stream.Format),
+			Kind: "video", URL: mediaURL(stream.MasterURL), Format: firstNonEmpty(stream.StreamDesc, stream.QualityType, stream.Format),
 			Width: stream.Width, Height: stream.Height, Duration: duration,
 		})
 	}
@@ -334,8 +395,8 @@ func (p *Provider) action(ctx context.Context, path string, body any) error {
 	if err := p.request(ctx, http.MethodPost, path, body, &result); err != nil {
 		return err
 	}
-	if !result.Success && result.Message != "" {
-		return fmt.Errorf("%s", result.Message)
+	if !result.Success {
+		return fmt.Errorf("小红书操作失败 (%s): %s", path, firstNonEmpty(result.Message, "sidecar 未确认操作成功"))
 	}
 	return nil
 }
@@ -350,15 +411,19 @@ type envelope struct {
 }
 
 func (p *Provider) request(ctx context.Context, method, path string, input, output any) error {
+	if pending, err := p.StartupStatus(); pending != nil {
+		return source.ErrStarting
+	} else if err != nil {
+		return fmt.Errorf("小红书启动失败: %w", err)
+	}
 	if err := p.requireSavedLogin(path); err != nil {
 		return err
 	}
-	select {
-	case p.requestGate <- struct{}{}:
-		defer func() { <-p.requestGate }()
-	case <-ctx.Done():
-		return fmt.Errorf("等待小红书 sidecar 空闲: %w", ctx.Err())
+	ctx, release, err := p.requestGate.enter(ctx)
+	if err != nil {
+		return fmt.Errorf("等待小红书 sidecar 空闲: %w", err)
 	}
+	defer release()
 	var body io.Reader
 	if input != nil {
 		encoded, err := json.Marshal(input)
@@ -546,13 +611,13 @@ func mapFeed(feed feed) domain.Item {
 		},
 		Liked: feed.NoteCard.InteractInfo.Liked, Favorited: feed.NoteCard.InteractInfo.Collected,
 	}
-	coverURL := firstNonEmpty(feed.NoteCard.Cover.URLDefault, feed.NoteCard.Cover.URLPre, feed.NoteCard.Cover.URL, firstCoverInfoURL(feed.NoteCard.Cover))
+	coverURL := mediaURL(feed.NoteCard.Cover.URLDefault, feed.NoteCard.Cover.URLPre, feed.NoteCard.Cover.URL, firstCoverInfoURL(feed.NoteCard.Cover))
 	if coverURL != "" {
 		kind := "image"
 		if feed.NoteCard.Type == "video" {
 			kind = "video"
 		}
-		media := domain.Media{Kind: kind, PreviewURL: coverURL, Width: feed.NoteCard.Cover.Width, Height: feed.NoteCard.Cover.Height}
+		media := domain.Media{Kind: kind, PreviewURL: mediaURL(feed.NoteCard.Cover.URLPre, coverURL), Width: feed.NoteCard.Cover.Width, Height: feed.NoteCard.Cover.Height}
 		if kind == "image" {
 			media.URL = coverURL
 		} else if feed.NoteCard.Video != nil {
@@ -573,6 +638,24 @@ func xhsProfileRef(userID, token string) domain.ProfileRef {
 		profile.URL += "?xsec_token=" + url.QueryEscape(token) + "&xsec_source=pc_note"
 	}
 	return profile
+}
+
+// The sidecar returns HTTP links for some CDN assets. Upgrade only known
+// media domains here so the transport can continue to reject plain HTTP.
+func mediaURL(values ...string) string {
+	raw := firstNonEmpty(values...)
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" || u.User != nil {
+		return raw
+	}
+	host := strings.ToLower(u.Hostname())
+	for _, suffix := range []string{"xhscdn.com", "xiaohongshu.com"} {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			u.Scheme = "https"
+			return u.String()
+		}
+	}
+	return raw
 }
 
 func firstCoverInfoURL(cover cover) string {

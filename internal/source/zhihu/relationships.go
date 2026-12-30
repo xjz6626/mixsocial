@@ -21,7 +21,11 @@ func (p *Provider) followingMember(ctx context.Context, ref domain.ProfileRef) (
 	if ref.Source != domain.SourceZhihu || strings.TrimSpace(ref.ID) == "" || strings.Trim(ref.ID, "0") == "" {
 		return "", false, fmt.Errorf("无效的知乎作者引用")
 	}
-	if !hasRequiredCookies(p.api.cookieSnapshot()) {
+	cookies, err := p.api.cookieSnapshot()
+	if err != nil {
+		return "", false, err
+	}
+	if !hasRequiredCookies(cookies) {
 		return "", false, loginError{message: "知乎关注操作需要有效登录"}
 	}
 	token := strings.TrimSpace(firstNonEmpty(ref.Token, ref.ID))

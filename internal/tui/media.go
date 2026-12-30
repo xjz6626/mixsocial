@@ -5,14 +5,17 @@ import (
 	"context"
 	"fmt"
 	"image"
-	"io"
-	"net/http"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"net/url"
 	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	_ "golang.org/x/image/webp"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/xjz6626/mixsocial/internal/domain"
 )
@@ -20,13 +23,10 @@ import (
 const (
 	maxMediaPreviews = 9
 	maxMediaBytes    = 12 << 20
-	maxMediaPixels   = 36_000_000
+	maxMediaPixels   = 16_000_000
 )
 
 func mergeListMedia(detail *domain.Detail, listItem domain.Item) {
-	if detail == nil {
-		return
-	}
 	// Some upstream detail endpoints omit fields already present in the feed.
 	// Keep the richer list metadata, notably for unanswered Zhihu questions.
 	if detail.Title == "" || detail.Ref.Source == domain.SourceZhihu && detail.Title == "知乎问题" {
@@ -65,6 +65,9 @@ func mergeListMedia(detail *domain.Detail, listItem domain.Item) {
 				break
 			}
 			if effectivePreviewURL(*media) == effectivePreviewURL(summaryMedia) {
+				if media.PreviewURL == "" || media.PreviewURL == media.URL {
+					media.PreviewURL = summaryMedia.PreviewURL
+				}
 				merged = true
 				break
 			}
@@ -96,11 +99,7 @@ func mediaSummary(media []domain.Media) string {
 }
 
 func (m *Model) prepareMediaLoads() []tea.Cmd {
-	if m.detail == nil {
-		return nil
-	}
 	ref := m.detail.Ref
-	referer := m.detail.Ref.URL
 	contentWidth := max(24, m.viewport.Width-4)
 	seen := make(map[string]bool)
 	var commands []tea.Cmd
@@ -119,7 +118,7 @@ func (m *Model) prepareMediaLoads() []tea.Cmd {
 			return
 		}
 		m.mediaPreviews[rawURL] = mediaPreview{loading: true}
-		commands = append(commands, loadMediaCmd(ref, rawURL, referer, m.timeout, m.mediaCache, spec))
+		commands = append(commands, m.loadMediaCmd(ref, rawURL, spec))
 	}
 	for _, media := range m.detail.Media {
 		queue(media, contentWidth)
@@ -132,73 +131,41 @@ func (m *Model) prepareMediaLoads() []tea.Cmd {
 	return commands
 }
 
-func loadMediaCmd(ref domain.Ref, rawURL, referer string, timeout time.Duration, cache *mediaCache, spec nativePreviewSpec) tea.Cmd {
+func (m Model) loadMediaCmd(ref domain.Ref, rawURL string, spec nativePreviewSpec) tea.Cmd {
+	req := m.requestID()
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), min(timeout, 20*time.Second))
+		ctx, cancel := context.WithTimeout(m.foregroundCtx, min(m.timeout, 20*time.Second))
 		defer cancel()
-		img, err := cache.load(ctx, rawURL, referer)
-		if err == nil {
-			_, err = cache.renderNative(rawURL, spec)
+		_, err := m.mediaCache.load(ctx, rawURL, ref.Source)
+		if err == nil && ctx.Err() == nil {
+			_, err = m.mediaCache.renderNative(rawURL, spec)
 		}
-		return mediaLoadedMsg{ref: ref, url: rawURL, image: img, err: err}
+		return mediaLoadedMsg{layout: m.layout, request: req, ref: ref, url: rawURL, err: err}
 	}
 }
 
-func downloadImage(ctx context.Context, rawURL, referer string) (image.Image, error) {
-	encoded, err := fetchImageBytes(ctx, rawURL, referer)
-	if err != nil {
-		return nil, err
-	}
-	return decodeImageBytes(encoded)
-}
+// Charge the full source raster until downscaling completes. The combined
+// budget covers 16 MP (122 MiB at 8 bytes/pixel) across all cache instances.
+var decodeBudget = semaphore.NewWeighted(maxMediaPixels)
 
-func fetchImageBytes(ctx context.Context, rawURL, referer string) ([]byte, error) {
-	if safeHTTPURL(rawURL) == "" {
-		return nil, fmt.Errorf("不支持的媒体地址")
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("创建图片请求: %w", err)
-	}
-	request.Header.Set("User-Agent", "mixsocial/0.3")
-	request.Header.Set("Accept", "image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.1")
-	if safeHTTPURL(referer) != "" {
-		request.Header.Set("Referer", referer)
-	}
-	response, err := http.DefaultClient.Do(request)
-	if err != nil {
-		return nil, fmt.Errorf("下载预览: %w", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, fmt.Errorf("下载预览: HTTP %d", response.StatusCode)
-	}
-	if response.ContentLength > maxMediaBytes {
-		return nil, fmt.Errorf("图片超过 %d MiB 限制", maxMediaBytes>>20)
-	}
-	encoded, err := io.ReadAll(io.LimitReader(response.Body, maxMediaBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("读取图片: %w", err)
-	}
-	if len(encoded) > maxMediaBytes {
-		return nil, fmt.Errorf("图片超过 %d MiB 限制", maxMediaBytes>>20)
-	}
-	return encoded, nil
-}
-
-func decodeImageBytes(encoded []byte) (image.Image, error) {
+func decodeImageBytes(ctx context.Context, encoded []byte) (image.Image, error) {
 	config, _, err := image.DecodeConfig(bytes.NewReader(encoded))
 	if err != nil {
 		return nil, fmt.Errorf("不支持的图片格式: %w", err)
 	}
-	if config.Width <= 0 || config.Height <= 0 || int64(config.Width)*int64(config.Height) > maxMediaPixels {
+	if config.Width <= 0 || config.Height <= 0 || config.Width > maxMediaPixels/config.Height {
 		return nil, fmt.Errorf("图片尺寸过大: %d×%d", config.Width, config.Height)
 	}
+	pixels := int64(config.Width) * int64(config.Height)
+	if err := decodeBudget.Acquire(ctx, pixels); err != nil {
+		return nil, err
+	}
+	defer decodeBudget.Release(pixels)
 	img, _, err := image.Decode(bytes.NewReader(encoded))
 	if err != nil {
 		return nil, fmt.Errorf("解码图片: %w", err)
 	}
-	return img, nil
+	return scaleTerminalImage(img, mediaDecodeSize, mediaDecodeSize), nil
 }
 
 func (m Model) renderMedia(media domain.Media, index, width int) string {
@@ -221,27 +188,22 @@ func (m Model) renderMedia(media domain.Media, index, width int) string {
 	if previewURL != "" {
 		preview, known := m.mediaPreviews[previewURL]
 		spec := m.nativePreviewSpec(width)
+		native, cached := m.mediaCache.native(previewURL, spec)
+		if !cached && media.PreviewURL != "" && media.PreviewURL != previewURL {
+			native, cached = m.mediaCache.native(media.PreviewURL, spec)
+		}
 		switch {
-		case m.imageConfig.protocol != imageProtocolBlocks:
-			if native, cached := m.mediaCache.native(previewURL, spec); cached {
-				parts = append(parts, native.display)
-			} else if known && preview.error != "" {
-				parts = append(parts, lipgloss.NewStyle().Foreground(errorColor).Render("预览加载失败: "+truncate(preview.error, max(20, width-8))))
-			} else if !known {
-				parts = append(parts, lipgloss.NewStyle().Foreground(mutedColor).Render(fmt.Sprintf("预览未自动加载（每篇最多 %d 项）", maxMediaPreviews)))
-			} else {
-				parts = append(parts, lipgloss.NewStyle().Foreground(mutedColor).Render("正在准备"+m.imageConfig.protocol.String()+"预览…"))
+		case cached:
+			parts = append(parts, native.display)
+			if native.transmit != "" {
+				m.kitty.queue(native)
 			}
-		case m.imageConfig.protocol == imageProtocolBlocks:
-			if rendered, cached := m.mediaCache.native(previewURL, spec); cached {
-				parts = append(parts, rendered.display)
-			} else if known && preview.error != "" {
-				parts = append(parts, lipgloss.NewStyle().Foreground(errorColor).Render("预览加载失败: "+truncate(preview.error, max(20, width-8))))
-			} else if known && preview.loading {
-				parts = append(parts, lipgloss.NewStyle().Foreground(mutedColor).Render("正在加载预览…"))
-			} else {
-				parts = append(parts, lipgloss.NewStyle().Foreground(mutedColor).Render(fmt.Sprintf("预览未自动加载（每篇最多 %d 项）", maxMediaPreviews)))
-			}
+		case known && preview.error != "":
+			parts = append(parts, lipgloss.NewStyle().Foreground(errorColor).Render("预览加载失败: "+truncate(preview.error, max(20, width-8))))
+		case known && preview.loading:
+			parts = append(parts, lipgloss.NewStyle().Foreground(mutedColor).Render("正在加载预览…"))
+		default:
+			parts = append(parts, lipgloss.NewStyle().Foreground(mutedColor).Render(fmt.Sprintf("预览未自动加载（每篇最多 %d 项）", maxMediaPreviews)))
 		}
 	}
 	linkURL := media.URL
@@ -287,36 +249,6 @@ func (m Model) nativePreviewSpec(width int) nativePreviewSpec {
 	}
 }
 
-func (m Model) kittyImagePreamble() string {
-	if m.imageConfig.protocol != imageProtocolKitty || m.detail == nil {
-		return ""
-	}
-	width := max(24, m.viewport.Width-4)
-	seen := make(map[string]bool)
-	var output strings.Builder
-	appendMedia := func(media domain.Media, mediaWidth int) {
-		rawURL := effectivePreviewURL(media)
-		spec := m.nativePreviewSpec(mediaWidth)
-		key := rawURL + fmt.Sprintf("\x00%d\x00%d", spec.columns, spec.rows)
-		if rawURL == "" || seen[key] {
-			return
-		}
-		seen[key] = true
-		if preview, ok := m.mediaCache.native(rawURL, spec); ok {
-			output.WriteString(preview.transmit)
-		}
-	}
-	for _, media := range m.detail.Media {
-		appendMedia(media, width)
-	}
-	for _, comment := range m.detail.Comments {
-		for _, media := range comment.Media {
-			appendMedia(media, max(20, width-3))
-		}
-	}
-	return output.String()
-}
-
 func formatMediaDuration(duration time.Duration) string {
 	duration = duration.Round(time.Second)
 	if duration < time.Minute {
@@ -325,15 +257,22 @@ func formatMediaDuration(duration time.Duration) string {
 	return fmt.Sprintf("%d:%02d", int(duration.Minutes()), int(duration.Seconds())%60)
 }
 
-func safeHTTPURL(rawURL string) string {
+func parseHTTPURL(rawURL string) *url.URL {
+	if strings.ContainsAny(rawURL, "\x00\x1b\r\n") {
+		return nil
+	}
 	parsed, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-		return ""
+		return nil
 	}
-	if strings.ContainsAny(rawURL, "\x00\x1b\r\n") {
-		return ""
+	return parsed
+}
+
+func safeHTTPURL(rawURL string) string {
+	if parsed := parseHTTPURL(rawURL); parsed != nil {
+		return parsed.String()
 	}
-	return parsed.String()
+	return ""
 }
 
 func terminalLink(label, rawURL string) string {
@@ -388,4 +327,41 @@ func terminalRGB(value interface{ RGBA() (r, g, b, a uint32) }) (uint8, uint8, u
 	g += 0xffff - a
 	b += 0xffff - a
 	return uint8(min(uint32(0xffff), r) >> 8), uint8(min(uint32(0xffff), g) >> 8), uint8(min(uint32(0xffff), b) >> 8)
+}
+
+type mediaLoadedMsg struct {
+	ref     domain.Ref
+	url     string
+	request requestID
+	layout  int
+	err     error
+}
+
+type mediaPreview struct {
+	error   string
+	loading bool
+}
+
+func (m Model) receiveMedia(msg mediaLoadedMsg) (tea.Model, tea.Cmd) {
+	if msg.request != m.requestID() || m.mode != detailView || m.detail.Ref != msg.ref || msg.layout != m.layout {
+		return m, nil
+	}
+	preview := mediaPreview{}
+	if msg.err != nil {
+		preview.error = msg.err.Error()
+		m.mediaFailed++
+	}
+	m.mediaPreviews[msg.url] = preview
+	m.mediaLoading = max(0, m.mediaLoading-1)
+	if m.mediaLoading == 0 {
+		if m.mediaFailed > 0 {
+			m.status = fmt.Sprintf("详情已载入，%d 项媒体预览失败", m.mediaFailed)
+		} else {
+			m.status = "详情和媒体已载入"
+		}
+	} else {
+		m.status = fmt.Sprintf("正在加载媒体，剩余 %d 项…", m.mediaLoading)
+	}
+	m.updateMediaBlocks(msg.url)
+	return m, nil
 }

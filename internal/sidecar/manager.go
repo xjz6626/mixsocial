@@ -82,6 +82,9 @@ func (m *Manager) Ensure(ctx context.Context) error {
 	if m.healthy(ctx) {
 		return m.protectSession()
 	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("等待小红书 sidecar 启动: %w", err)
+	}
 	if !m.local {
 		return fmt.Errorf("小红书服务 %s 不可用；远程地址不会被自动启动", m.endpoint)
 	}
@@ -101,8 +104,7 @@ func (m *Manager) Ensure(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			_ = m.Close()
-			return fmt.Errorf("等待小红书 sidecar 启动: %w", ctx.Err())
+			return errors.Join(fmt.Errorf("等待小红书 sidecar 启动: %w", ctx.Err()), m.Close())
 		case err := <-done:
 			m.mu.Lock()
 			m.command = nil
@@ -133,19 +135,18 @@ func (m *Manager) startLocked() error {
 	if err := os.MkdirAll(filepath.Dir(m.sessionPath), 0o700); err != nil {
 		return fmt.Errorf("创建小红书会话目录: %w", err)
 	}
+	if err := m.protectSession(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(m.logPath), 0o700); err != nil {
 		return fmt.Errorf("创建 sidecar 日志目录: %w", err)
-	}
-	if err := os.Chmod(filepath.Dir(m.sessionPath), 0o700); err != nil {
-		return fmt.Errorf("保护小红书会话目录: %w", err)
 	}
 	logFile, err := os.OpenFile(m.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return fmt.Errorf("打开 sidecar 日志: %w", err)
 	}
 
-	command := exec.Command(binary, "-headless=true", "-port="+m.listen)
-	configureProcess(command)
+	command := sidecarCommand(binary, "-headless=true", "-port="+m.listen)
 	command.Stdout = logFile
 	command.Stderr = logFile
 	command.Env = replaceEnv(os.Environ(), map[string]string{

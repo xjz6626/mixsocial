@@ -132,22 +132,22 @@ func TestExplicitImageProtocolAndVisibleStatus(t *testing.T) {
 func TestMediaCacheUsesDiskWithoutRedownloading(t *testing.T) {
 	encoded := testPNG(t, 32, 24)
 	requests := 0
-	oldClient := http.DefaultClient
-	http.DefaultClient = &http.Client{Transport: mediaRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+	transport := mediaRoundTripFunc(func(request *http.Request) (*http.Response, error) {
 		requests++
 		return imageResponse(request, encoded), nil
-	})}
-	defer func() { http.DefaultClient = oldClient }()
+	})
 
 	directory := t.TempDir()
 	first := newMediaCache()
+	first.transport = transport
 	first.directory = directory
-	if _, err := first.load(context.Background(), "https://img.test/cached.png", ""); err != nil {
+	if _, err := first.load(context.Background(), "https://img.xhscdn.com/cached.png", domain.SourceXHS); err != nil {
 		t.Fatal(err)
 	}
 	second := newMediaCache()
+	second.transport = transport
 	second.directory = directory
-	if _, err := second.load(context.Background(), "https://img.test/cached.png", ""); err != nil {
+	if _, err := second.load(context.Background(), "https://img.xhscdn.com/cached.png", domain.SourceXHS); err != nil {
 		t.Fatal(err)
 	}
 	if requests != 1 {
@@ -157,15 +157,14 @@ func TestMediaCacheUsesDiskWithoutRedownloading(t *testing.T) {
 
 func TestMediaCacheDoesNotCollapseNativeSourceTo640x360(t *testing.T) {
 	encoded := testPNG(t, 1000, 700)
-	oldClient := http.DefaultClient
-	http.DefaultClient = &http.Client{Transport: mediaRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+	transport := mediaRoundTripFunc(func(request *http.Request) (*http.Response, error) {
 		return imageResponse(request, encoded), nil
-	})}
-	defer func() { http.DefaultClient = oldClient }()
+	})
 
 	cache := newMediaCache()
+	cache.transport = transport
 	cache.directory = t.TempDir()
-	img, err := cache.load(context.Background(), "https://img.test/large.png", "")
+	img, err := cache.load(context.Background(), "https://img.xhscdn.com/large.png", domain.SourceXHS)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +198,7 @@ type prefetchTestProvider struct {
 	calls   map[string]int
 }
 
-func (p *prefetchTestProvider) ID() domain.SourceID { return domain.SourceDemo }
+func (p *prefetchTestProvider) ID() domain.SourceID { return domain.SourceXHS }
 func (p *prefetchTestProvider) Name() string        { return "prefetch test" }
 func (p *prefetchTestProvider) Capabilities() source.Capability {
 	return source.CapabilityFeed | source.CapabilitySearch | source.CapabilityDetail
@@ -220,23 +219,22 @@ func (p *prefetchTestProvider) Detail(_ context.Context, ref domain.Ref) (domain
 func TestPagePrefetchCachesEveryTopicAndItsMedia(t *testing.T) {
 	encoded := testPNG(t, 48, 36)
 	mediaRequests := 0
-	oldClient := http.DefaultClient
-	http.DefaultClient = &http.Client{Transport: mediaRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+	transport := mediaRoundTripFunc(func(request *http.Request) (*http.Response, error) {
 		mediaRequests++
 		return imageResponse(request, encoded), nil
-	})}
-	defer func() { http.DefaultClient = oldClient }()
+	})
 
 	provider := &prefetchTestProvider{details: make(map[string]domain.Detail), calls: make(map[string]int)}
 	for _, id := range []string{"one", "two", "three", "four"} {
-		item := domain.Item{Ref: domain.Ref{Source: domain.SourceDemo, ID: id, URL: "https://post.test/" + id}, Title: id}
+		item := domain.Item{Ref: domain.Ref{Source: domain.SourceXHS, ID: id, URL: "https://post.test/" + id}, Title: id}
 		provider.items = append(provider.items, item)
-		item.Media = []domain.Media{{Kind: "image", URL: "https://img.test/" + id + ".png", PreviewURL: "https://img.test/" + id + ".png"}}
+		item.Media = []domain.Media{{Kind: "image", URL: "https://img.xhscdn.com/" + id + ".png", PreviewURL: "https://img.xhscdn.com/" + id + ".png"}}
 		provider.details[id] = domain.Detail{Item: item, Body: "body " + id}
 	}
 
 	model := New(source.NewMixed(provider), 2*time.Second)
 	model.imageConfig = terminalImageConfig{protocol: imageProtocolBlocks}
+	model.mediaCache.transport = transport
 	model.mediaCache.directory = t.TempDir()
 	model.resize(100, 36)
 	page := model.Init()().(pageMsg)
@@ -253,7 +251,7 @@ func TestPagePrefetchCachesEveryTopicAndItsMedia(t *testing.T) {
 		if provider.calls[item.Ref.ID] != 1 {
 			t.Fatalf("detail %s fetched %d times", item.Ref.ID, provider.calls[item.Ref.ID])
 		}
-		if _, cached := model.mediaCache.get("https://img.test/" + item.Ref.ID + ".png"); !cached {
+		if _, cached := model.mediaCache.get("https://img.xhscdn.com/" + item.Ref.ID + ".png"); !cached {
 			t.Fatalf("media %s was not cached", item.Ref.ID)
 		}
 	}

@@ -91,6 +91,7 @@ type apiClient struct {
 	endpoints  Endpoints
 	mu         sync.RWMutex
 	cookies    map[string]string
+	sessionErr error
 }
 
 func newAPIClient(httpClient *http.Client, endpoints Endpoints, cookies map[string]string) *apiClient {
@@ -109,17 +110,21 @@ func (c *apiClient) setCookies(cookies map[string]string) {
 	}
 	c.mu.Lock()
 	c.cookies = copied
+	c.sessionErr = nil
 	c.mu.Unlock()
 }
 
-func (c *apiClient) cookieSnapshot() map[string]string {
+func (c *apiClient) cookieSnapshot() (map[string]string, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
+	if c.sessionErr != nil {
+		return nil, c.sessionErr
+	}
 	copied := make(map[string]string, len(c.cookies))
 	for name, value := range c.cookies {
 		copied[name] = value
 	}
-	return copied
+	return copied, nil
 }
 
 func (c *apiClient) close() { c.httpClient.CloseIdleConnections() }
@@ -199,7 +204,10 @@ func (c *apiClient) do(ctx context.Context, method, target string, body io.Reade
 	for name, value := range headers {
 		request.Header.Set(name, value)
 	}
-	cookies := c.cookieSnapshot()
+	cookies, err := c.cookieSnapshot()
+	if err != nil {
+		return nil, err
+	}
 	for name, value := range cookies {
 		request.AddCookie(&http.Cookie{Name: name, Value: value})
 	}
