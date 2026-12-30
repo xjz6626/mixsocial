@@ -23,9 +23,8 @@ class _MixsocialAppState extends State<MixsocialApp> {
 
   Future<MixsocialController> _createController() async {
     final controller = widget.controller ?? await MixsocialController.create();
-    // Never hold the first frame for a remote platform. Cached content or the
-    // loading skeleton appears immediately while sources refresh behind it.
-    unawaited(controller.refresh());
+    // Show the first frame immediately, preserving unfinished cached reading.
+    unawaited(controller.loadInitialFeed());
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       unawaited(

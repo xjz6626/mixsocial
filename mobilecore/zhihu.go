@@ -129,6 +129,20 @@ func (z *Zhihu) CommentsWithRequest(requestID, refJSON, cursor string) (string, 
 	return encode(page, err)
 }
 
+func (z *Zhihu) FloorRepliesWithRequest(requestID, refJSON, cursor string) (string, error) {
+	ref, err := zhihuRef(refJSON)
+	if err != nil {
+		return "", err
+	}
+	op, err := z.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	page, err := op.provider.FloorReplies(op.ctx, ref, cursor)
+	return encode(page, err)
+}
+
 func (z *Zhihu) LikeWithRequest(requestID, refJSON string, value bool) error {
 	ref, err := zhihuRef(refJSON)
 	if err != nil {
@@ -167,6 +181,30 @@ func (z *Zhihu) FollowingWithRequest(requestID, refJSON string) (string, error) 
 	defer op.finish()
 	value, err := op.provider.Following(op.ctx, ref)
 	return encode(map[string]bool{"following": value}, err)
+}
+
+func (z *Zhihu) ProfileWithRequest(requestID, refJSON, cursor string) (string, error) {
+	ref, err := relationshipRef(refJSON, domain.SourceZhihu)
+	if err != nil {
+		return "", err
+	}
+	op, err := z.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	page, err := op.provider.Profile(op.ctx, ref, cursor)
+	return encode(page, err)
+}
+
+func (z *Zhihu) FollowingAuthorsWithRequest(requestID, cursor string) (string, error) {
+	op, err := z.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	page, err := op.provider.FollowingAuthors(op.ctx, cursor)
+	return encode(page, err)
 }
 
 func (z *Zhihu) CommentWithRequest(requestID, refJSON, body string) error {

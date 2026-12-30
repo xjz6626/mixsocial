@@ -152,7 +152,7 @@ List<ReadingBlock> parseReadingBlocks(String value) {
   return blocks;
 }
 
-class StructuredBody extends StatelessWidget {
+class StructuredBody extends StatefulWidget {
   const StructuredBody({
     super.key,
     required this.content,
@@ -168,7 +168,24 @@ class StructuredBody extends StatelessWidget {
   final bool showImages;
 
   @override
+  State<StructuredBody> createState() => _StructuredBodyState();
+}
+
+class _StructuredBodyState extends State<StructuredBody> {
+  late List<ReadingBlock> _blocks = parseReadingBlocks(widget.content);
+
+  @override
+  void didUpdateWidget(covariant StructuredBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.content != widget.content) {
+      _blocks = parseReadingBlocks(widget.content);
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final preferences = widget.preferences;
+    final source = widget.source;
     final style = Theme.of(context).textTheme.bodyLarge?.copyWith(
       fontSize: preferences.fontSize,
       height: preferences.lineHeight,
@@ -176,24 +193,16 @@ class StructuredBody extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        for (final block in parseReadingBlocks(
-          content,
-        ).where((block) => showImages || block.kind != 'image'))
+        for (final block in _blocks.where(
+          (block) => widget.showImages || block.kind != 'image',
+        ))
           Padding(
             padding: const EdgeInsets.only(bottom: 12),
             child: switch (block.kind) {
-              'image' => GestureDetector(
-                onTap: () => onImage(block.media!),
-                child: AspectRatio(
-                  aspectRatio: block.media!.aspectRatio.clamp(.2, 3),
-                  child: ProgressiveSourceNetworkImage(
-                    media: block.media!,
-                    source: source,
-                    quality: MediaImageQuality.detail,
-                    maxDimension: 2560,
-                    fit: BoxFit.contain,
-                  ),
-                ),
+              'image' => _StructuredImageBlock(
+                media: block.media!,
+                source: source,
+                onTap: () => widget.onImage(block.media!),
               ),
               'link' => TextButton.icon(
                 onPressed: () async {
@@ -241,6 +250,94 @@ class StructuredBody extends StatelessWidget {
             },
           ),
       ],
+    );
+  }
+}
+
+class _StructuredImageBlock extends StatelessWidget {
+  const _StructuredImageBlock({
+    required this.media,
+    required this.source,
+    required this.onTap,
+  });
+
+  final MediaItem media;
+  final SourceId source;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final isLong = media.isLongImage;
+    final ratio = media.aspectRatio.clamp(isLong ? 0.55 : 0.45, 2.6);
+    final badge = media.isGif
+        ? 'GIF'
+        : isLong
+        ? '点击展开长图'
+        : '';
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(12),
+      child: Material(
+        color: Theme.of(context).colorScheme.surfaceContainerHighest,
+        child: InkWell(
+          onTap: onTap,
+          child: AspectRatio(
+            aspectRatio: ratio,
+            child: Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                ProgressiveSourceNetworkImage(
+                  media: media,
+                  source: source,
+                  quality: MediaImageQuality.detail,
+                  maxDimension: 2560,
+                  fit: isLong ? BoxFit.cover : BoxFit.contain,
+                  alignment: isLong ? Alignment.topCenter : Alignment.center,
+                  semanticLabel: '正文图片，点按全屏查看',
+                ),
+                if (badge.isNotEmpty)
+                  Positioned(
+                    right: 10,
+                    bottom: 10,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.68),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            if (isLong) ...<Widget>[
+                              const Icon(
+                                Icons.unfold_more_rounded,
+                                size: 14,
+                                color: Colors.white,
+                              ),
+                              const SizedBox(width: 3),
+                            ],
+                            Text(
+                              badge,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

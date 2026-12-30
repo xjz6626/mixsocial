@@ -48,9 +48,13 @@ class _Settings extends LocalSettings {
   bool failWrites = false;
 
   @override
-  Future<void> setFollowing(ProfileRef profile, bool value) async {
+  Future<void> setFollowing(
+    ProfileRef profile,
+    bool value, {
+    Author? author,
+  }) async {
     if (failWrites) throw StateError('disk full');
-    await super.setFollowing(profile, value);
+    await super.setFollowing(profile, value, author: author);
   }
 }
 

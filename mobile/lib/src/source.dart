@@ -55,6 +55,10 @@ abstract interface class RelationshipStateReader {
   Future<bool> following(ProfileRef profile);
 }
 
+abstract interface class FollowingAuthorsReader {
+  Future<AuthorPage> followingAuthors({String cursor = ''});
+}
+
 abstract interface class CommentInteractor {
   Future<void> commentLike(ContentRef ref, ContentRef comment, bool value);
 }

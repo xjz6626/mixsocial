@@ -342,6 +342,54 @@ func TestDecodePostsResponseIncludesPaginationAndFloorReplies(t *testing.T) {
 	}
 }
 
+func TestDecodePostsResponseResolvesPreviewReplyAuthors(t *testing.T) {
+	user := appendUint(nil, 2, 84)
+	user = appendString(user, 3, "reply-account")
+	user = appendString(user, 4, "预览回复者")
+	user = appendString(user, 5, "reply-portrait")
+	embedded := appendUint(nil, 2, 126)
+	embedded = appendString(embedded, 4, "内嵌作者")
+	var previews []byte
+	for index, authorID := range []uint64{84, 126, 999} {
+		reply := appendUint(nil, 1, uint64(300+index))
+		reply = appendBytes(reply, 2, appendString(nil, 2, "预览正文"))
+		reply = appendUint(reply, 4, authorID)
+		if authorID == 126 {
+			reply = appendBytes(reply, 7, embedded)
+		}
+		previews = appendBytes(previews, 2, reply)
+	}
+	post := appendUint(nil, 1, 200)
+	post = appendUint(post, 3, 2)
+	post = appendUint(post, 19, 42)
+	post = appendBytes(post, 15, previews)
+	data := appendBytes(nil, 6, post)
+	data = appendBytes(data, 13, user)
+	ref := domain.Ref{Source: domain.SourceTieba, ID: "12345", Token: "99", URL: "https://tieba.baidu.com/p/12345"}
+	detail, err := decodePostsResponse(appendBytes(nil, 2, data), ref, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(detail.Comments) != 1 || len(detail.Comments[0].Replies) != 3 {
+		t.Fatalf("unexpected preview replies: %+v", detail.Comments)
+	}
+	replies := detail.Comments[0].Replies
+	if author := replies[0].Author; author.ID != "84" || author.Name != "预览回复者" || author.Avatar == "" || author.Ref.ID != "84" || author.Ref.URL != "https://tieba.baidu.com/home/main?un=reply-account" {
+		t.Errorf("preview did not resolve its own author from the user table: %+v", author)
+	}
+	if author := replies[1].Author; author.ID != "126" || author.Name != "内嵌作者" {
+		t.Errorf("lost embedded author absent from the user table: %+v", author)
+	}
+	if author := replies[2].Author; author.ID != "999" || author.Name != "" {
+		t.Errorf("unknown author must not inherit another reply or parent author: %+v", author)
+	}
+	for _, reply := range replies {
+		if reply.Body != "预览正文" || reply.Ref.ParentID != "200" || reply.Ref.Token != "99" {
+			t.Errorf("changed reply content or target: %+v", reply)
+		}
+	}
+}
+
 func TestDecodeFloorRepliesResponse(t *testing.T) {
 	author := appendUint(nil, 2, 84)
 	author = appendString(author, 4, "回复者")
@@ -556,5 +604,52 @@ func TestExpiredBatchDrainsBufferedForums(t *testing.T) {
 		if results[i] == nil || results[i].index != i {
 			t.Fatalf("lost buffered result %d", i)
 		}
+	}
+}
+
+func TestForumSortAndGoodThreadsAndFlags(t *testing.T) {
+	var seenGood uint64
+	var seenSort uint64
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		reader, _ := r.MultipartReader()
+		part, _ := reader.NextPart()
+		raw, _ := io.ReadAll(part)
+		root, _ := parseFields(raw)
+		data, _ := parseFields(firstBytes(root, 1))
+		seenGood = firstUint(data, 4)
+		seenSort = firstUint(data, 47)
+
+		var topThread []byte
+		topThread = appendUint(topThread, 1, 1001)
+		topThread = appendString(topThread, 3, "吧规置顶")
+		topThread = appendUint(topThread, 9, 1)
+
+		var goodThread []byte
+		goodThread = appendUint(goodThread, 1, 1002)
+		goodThread = appendString(goodThread, 3, "年度精华汇总")
+		goodThread = appendUint(goodThread, 10, 1)
+
+		var respData []byte
+		respData = appendBytes(respData, 7, topThread)
+		respData = appendBytes(respData, 7, goodThread)
+		resp := appendBytes(appendBytes(nil, 1, []byte{}), 2, respData)
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(resp))}, nil
+	})}
+	p := New(Config{Client: client})
+	page, err := p.Forum(context.Background(), "golang", "1", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seenGood != 1 || seenSort != 0 {
+		t.Fatalf("expected is_good=1 and sort=0, got is_good=%d sort=%d", seenGood, seenSort)
+	}
+	if len(page.Items) != 2 {
+		t.Fatalf("expected 2 items, got %d", len(page.Items))
+	}
+	if len(page.Items[0].Tags) != 2 || page.Items[0].Tags[1] != "置顶" {
+		t.Fatalf("expected top tag on first item, got %v", page.Items[0].Tags)
+	}
+	if len(page.Items[1].Tags) != 2 || page.Items[1].Tags[1] != "精华" {
+		t.Fatalf("expected good tag on second item, got %v", page.Items[1].Tags)
 	}
 }

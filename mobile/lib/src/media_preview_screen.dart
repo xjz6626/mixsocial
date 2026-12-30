@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
@@ -8,6 +10,33 @@ import 'models.dart';
 import 'network_media.dart';
 
 Object mediaHeroTag(SourceId source, MediaItem media) => (source, media);
+
+/// All entry points use the same transparent route so dragging an image down
+/// reveals the reading position underneath it.
+Future<void> openMediaPreview(
+  BuildContext context, {
+  required SourceId source,
+  required MediaItem media,
+  List<MediaItem> images = const [],
+  int? initialIndex,
+}) => Navigator.of(context).push<void>(
+  PageRouteBuilder<void>(
+    opaque: false,
+    barrierColor: Colors.transparent,
+    transitionDuration: const Duration(milliseconds: 220),
+    reverseTransitionDuration: const Duration(milliseconds: 180),
+    pageBuilder: (_, _, _) => MediaPreviewScreen(
+      source: source,
+      media: media,
+      mediaItems: images,
+      initialIndex: initialIndex,
+    ),
+    transitionsBuilder: (_, animation, _, child) => FadeTransition(
+      opacity: animation.drive(CurveTween(curve: Curves.easeOutCubic)),
+      child: child,
+    ),
+  ),
+);
 
 class MediaPreviewScreen extends StatefulWidget {
   const MediaPreviewScreen({
@@ -53,23 +82,44 @@ class _MediaPreviewScreenState extends State<MediaPreviewScreen>
   Offset? _origin;
   VelocityTracker? _velocity;
   late final List<MediaItem> _images;
-  late final List<TransformationController> _transforms;
   late final PageController _pages;
+  late final List<TransformationController> _transforms;
   late int _index;
   bool _busy = false;
 
   @override
   void initState() {
     super.initState();
-    _images = widget.mediaItems.where((item) => item.kind != 'video').toList();
-    if (_images.isEmpty) _images.add(widget.media);
-    final selected = _images.contains(widget.media)
+    final seen = <String>{};
+    _images = widget.mediaItems
+        .where((item) => item.kind != 'video')
+        .where((item) {
+          final normalized = normalizeMediaUrl(item.fullImageUrl);
+          return normalized.isEmpty || seen.add(normalized);
+        })
+        .toList();
+    var selected = _images.contains(widget.media)
         ? _images.indexOf(widget.media)
-        : _images.indexWhere((item) => item.url == widget.media.url);
-    _index = (widget.initialIndex ?? (selected < 0 ? 0 : selected)).clamp(
-      0,
-      _images.length - 1,
-    );
+        : _images.indexWhere(
+            (item) =>
+                normalizeMediaUrl(item.fullImageUrl) ==
+                normalizeMediaUrl(widget.media.fullImageUrl),
+          );
+    // A nested reply/HTML image may be absent from an older parent's gallery.
+    // Always keep the image the user actually tapped reachable.
+    if (selected < 0) {
+      _images.add(widget.media);
+      selected = _images.length - 1;
+    }
+    final requested = widget.initialIndex;
+    _index =
+        requested != null &&
+            requested >= 0 &&
+            requested < _images.length &&
+            normalizeMediaUrl(_images[requested].fullImageUrl) ==
+                normalizeMediaUrl(widget.media.fullImageUrl)
+        ? requested
+        : selected;
     _pages = PageController(initialPage: _index);
     _scrolls = List.generate(_images.length, (_) => ScrollController());
     _transforms = List.generate(
@@ -104,15 +154,11 @@ class _MediaPreviewScreenState extends State<MediaPreviewScreen>
     setState(() => _busy = true);
     try {
       await MediaTools.image(media, widget.source, save: save);
-      if (mounted && save) {
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('图片已保存')));
-      }
+      if (mounted && save) _message('图片已保存');
     } on PlatformException catch (error) {
       if (error.code != 'cancelled') _message(error.message ?? '图片操作失败，请重试');
     } catch (_) {
-      _message('图片操作失败，可能是地址不受支持或网络不可用');
+      _message('图片操作失败，请检查网络后重试');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -128,7 +174,8 @@ class _MediaPreviewScreenState extends State<MediaPreviewScreen>
 
   Future<void> _showActions() async {
     if (_busy) return;
-    final action = await showModalBottomSheet<bool>(
+    unawaited(HapticFeedback.selectionClick());
+    final action = await showModalBottomSheet<String>(
       context: context,
       builder: (context) => SafeArea(
         child: Column(
@@ -137,18 +184,28 @@ class _MediaPreviewScreenState extends State<MediaPreviewScreen>
             ListTile(
               leading: const Icon(Icons.download_outlined),
               title: const Text('保存图片'),
-              onTap: () => Navigator.pop(context, true),
+              onTap: () => Navigator.pop(context, 'save'),
             ),
             ListTile(
               leading: const Icon(Icons.share_outlined),
               title: const Text('分享图片'),
-              onTap: () => Navigator.pop(context, false),
+              onTap: () => Navigator.pop(context, 'share'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.fit_screen_rounded),
+              title: const Text('复原缩放'),
+              onTap: () => Navigator.pop(context, 'reset'),
             ),
           ],
         ),
       ),
     );
-    if (action != null && mounted) await _action(action);
+    if (!mounted || action == null) return;
+    if (action == 'reset') {
+      _reset();
+    } else {
+      await _action(action == 'save');
+    }
   }
 
   TransformationController get _transform => _transforms[_index];
@@ -186,8 +243,7 @@ class _MediaPreviewScreenState extends State<MediaPreviewScreen>
   }
 
   void _reset() {
-    _zoom.stop();
-    _transform.value = Matrix4.identity();
+    _animateZoom(Offset.zero, 1);
     final scroll = _scrolls[_index];
     if (scroll.hasClients) scroll.jumpTo(0);
   }
@@ -303,9 +359,12 @@ class _MediaPreviewScreenState extends State<MediaPreviewScreen>
             media: media,
             source: widget.source,
             quality: MediaImageQuality.original,
-            fit: BoxFit.contain,
+            fit: long ? BoxFit.fitWidth : BoxFit.contain,
             alignment: long ? Alignment.topCenter : Alignment.center,
-            maxDimension: 4096,
+            maxDimension: galleryDecodeDimension(
+              media,
+              decodedSize: _sizes[index],
+            ),
             previewMaxDimension: 1280,
             onImageSize: _sizes.containsKey(index)
                 ? null
@@ -360,37 +419,40 @@ class _MediaPreviewScreenState extends State<MediaPreviewScreen>
     },
   );
 
-  Widget _bar({required bool top, required List<Widget> children}) => Align(
-    alignment: top ? Alignment.topCenter : Alignment.bottomCenter,
-    child: IgnorePointer(
-      ignoring: !_chrome,
-      child: AnimatedOpacity(
-        key: Key(top ? 'media-top-bar' : 'media-bottom-bar'),
-        opacity: _chrome ? 1 : 0,
-        duration: const Duration(milliseconds: 180),
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: top ? Alignment.topCenter : Alignment.bottomCenter,
-              end: top ? Alignment.bottomCenter : Alignment.topCenter,
-              colors: const [Colors.black87, Colors.transparent],
+  Widget _bar({required bool top, required List<Widget> children}) {
+    final visible = _chrome && _drag.value == 0;
+    return Align(
+      alignment: top ? Alignment.topCenter : Alignment.bottomCenter,
+      child: IgnorePointer(
+        ignoring: !visible,
+        child: AnimatedOpacity(
+          key: Key(top ? 'media-top-bar' : 'media-bottom-bar'),
+          opacity: visible ? 1 : 0,
+          duration: const Duration(milliseconds: 180),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: top ? Alignment.topCenter : Alignment.bottomCenter,
+                end: top ? Alignment.bottomCenter : Alignment.topCenter,
+                colors: const [Colors.black87, Colors.transparent],
+              ),
             ),
-          ),
-          child: SafeArea(
-            top: top,
-            bottom: !top,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: children,
+            child: SafeArea(
+              top: top,
+              bottom: !top,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: children,
+                ),
               ),
             ),
           ),
         ),
       ),
-    ),
-  );
+    );
+  }
 
   void _originalSize() {
     final viewport = MediaQuery.sizeOf(context);
@@ -433,7 +495,10 @@ class _MediaPreviewScreenState extends State<MediaPreviewScreen>
                   _bar(
                     top: true,
                     children: [
-                      BackButton(color: Colors.white),
+                      const Tooltip(
+                        message: '关闭图片',
+                        child: BackButton(color: Colors.white),
+                      ),
                       Text(
                         _images.length > 1
                             ? '${_index + 1}/${_images.length}'

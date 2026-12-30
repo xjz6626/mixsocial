@@ -26,6 +26,63 @@ Widget _host(Widget child) => MaterialApp(
 );
 
 void main() {
+  test(
+    'long screenshot decode retains readable width within the dimension limit',
+    () {
+      const long = MediaItem(
+        kind: 'image',
+        width: 1200,
+        height: 12000,
+        url: 'https://pic.zhimg.com/long.jpg',
+      );
+      expect(galleryDecodeDimension(long), 12000);
+      const enormous = MediaItem(kind: 'image', width: 1000, height: 100000);
+      expect(galleryDecodeDimension(enormous), 16384);
+      expect(
+        galleryDecodeDimension(
+          const MediaItem(kind: 'image', width: 4000, height: 3000),
+        ),
+        4096,
+      );
+    },
+  );
+
+  test('GIF URL identification is independent of the preview URL', () {
+    expect(
+      const MediaItem(
+        kind: 'image',
+        url: 'https://img.example/a.gif',
+        previewUrl: 'https://img.example/a.jpg',
+      ).isGif,
+      isTrue,
+    );
+    expect(
+      const MediaItem(kind: 'video', url: 'https://img.example/a.gif').isGif,
+      isFalse,
+    );
+  });
+
+  test(
+    'Zhihu original upgrade keeps host and signing query and retains fallback',
+    () {
+      const media = MediaItem(
+        kind: 'image',
+        url: 'https://pic.zhimg.com/v2-abc_720w.jpg?token=signed',
+      );
+      final urls = mediaImageCandidates(
+        media,
+        SourceId.zhihu,
+        MediaImageQuality.original,
+      );
+      expect(urls.first, 'https://pic.zhimg.com/v2-abc_r.jpg?token=signed');
+      expect(urls, contains(media.url));
+      expect(
+        zhihuOriginalImageUrl('https://example.com/x_b.jpg'),
+        'https://example.com/x_b.jpg',
+      );
+    },
+  );
+
   test('XHS video cover also prefers high-quality image candidates', () {
     const media = MediaItem(
       kind: 'video',

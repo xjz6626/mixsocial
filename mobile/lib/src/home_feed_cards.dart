@@ -22,6 +22,7 @@ class HomeFeedCards extends StatelessWidget {
     super.key,
     required this.controller,
     required this.onOpen,
+    this.onOpenMedia,
     required this.onAuthorTap,
     required this.onForumTap,
     required this.onAuthorActions,
@@ -29,6 +30,7 @@ class HomeFeedCards extends StatelessWidget {
 
   final MixsocialController controller;
   final ValueChanged<FeedItem> onOpen;
+  final void Function(FeedItem item, MediaItem media, int index)? onOpenMedia;
   final ValueChanged<Author> onAuthorTap;
   final ValueChanged<String> onForumTap;
   final ValueChanged<Author> onAuthorActions;
@@ -87,7 +89,11 @@ class HomeFeedCards extends StatelessWidget {
         child: buildCard(
           item: item,
           density: controller.density,
+          isRead: controller.isRead(item),
           onTap: () => onOpen(item),
+          onOpenMedia: onOpenMedia == null
+              ? null
+              : (media, mediaIndex) => onOpenMedia!(item, media, mediaIndex),
           onAuthorTap: canOpenAuthor ? () => onAuthorTap(item.author) : null,
           onForumTap: onForumTap,
           onBlockForum: () => unawaited(_blockForum(context, item)),
@@ -347,6 +353,8 @@ class MasonryFeedCard extends StatelessWidget {
     super.key,
     required this.item,
     required this.onTap,
+    this.onOpenMedia,
+    this.isRead = false,
     this.density = FeedDensity.standard,
     this.onAuthorTap,
     this.onForumTap,
@@ -357,6 +365,8 @@ class MasonryFeedCard extends StatelessWidget {
 
   final FeedItem item;
   final VoidCallback onTap;
+  final void Function(MediaItem selected, int index)? onOpenMedia;
+  final bool isRead;
   final FeedDensity density;
   final VoidCallback? onAuthorTap;
   final ValueChanged<String>? onForumTap;
@@ -367,6 +377,7 @@ class MasonryFeedCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final title = item.title.isNotEmpty ? item.title : item.summary;
+    final colors = Theme.of(context).colorScheme;
     return Card(
       key: Key('masonry-${item.ref.source.id}-${item.ref.id}'),
       child: InkWell(
@@ -376,7 +387,12 @@ class MasonryFeedCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
             if (item.media.isNotEmpty)
-              FeedMediaPreview(item: item)
+              FeedMediaPreview(
+                item: item,
+                onTap: item.media.first.kind == 'image' && onOpenMedia != null
+                    ? () => onOpenMedia!(item.media.first, 0)
+                    : null,
+              )
             else
               Padding(
                 padding: const EdgeInsets.fromLTRB(10, 10, 10, 0),
@@ -400,7 +416,12 @@ class MasonryFeedCard extends StatelessWidget {
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: Theme.of(context).textTheme.titleSmall
-                              ?.copyWith(fontWeight: FontWeight.w700),
+                              ?.copyWith(
+                                fontWeight: FontWeight.w700,
+                                color: isRead
+                                    ? colors.onSurfaceVariant
+                                    : colors.onSurface,
+                              ),
                         ),
                       ),
                       ?quickActions,
@@ -491,6 +512,8 @@ class ListFeedCard extends StatelessWidget {
     super.key,
     required this.item,
     required this.onTap,
+    this.onOpenMedia,
+    this.isRead = false,
     this.density = FeedDensity.standard,
     this.onAuthorTap,
     this.onForumTap,
@@ -501,6 +524,8 @@ class ListFeedCard extends StatelessWidget {
 
   final FeedItem item;
   final VoidCallback onTap;
+  final void Function(MediaItem selected, int index)? onOpenMedia;
+  final bool isRead;
   final FeedDensity density;
   final VoidCallback? onAuthorTap;
   final ValueChanged<String>? onForumTap;
@@ -512,6 +537,9 @@ class ListFeedCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final title = item.title.isNotEmpty ? item.title : item.summary;
     final hasMedia = item.media.isNotEmpty;
+    final imageItems = item.media.where((m) => m.kind != 'video').toList();
+    final showMultiImageGrid = imageItems.length >= 2;
+    final colors = Theme.of(context).colorScheme;
     return Card(
       key: Key('list-${item.ref.source.id}-${item.ref.id}'),
       child: InkWell(
@@ -592,7 +620,12 @@ class ListFeedCard extends StatelessWidget {
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: Theme.of(context).textTheme.titleMedium
-                              ?.copyWith(fontWeight: FontWeight.w700),
+                              ?.copyWith(
+                                fontWeight: FontWeight.w700,
+                                color: isRead
+                                    ? colors.onSurfaceVariant
+                                    : colors.onSurface,
+                              ),
                         ),
                         if (item.summary.isNotEmpty &&
                             item.summary != title) ...<Widget>[
@@ -601,8 +634,10 @@ class ListFeedCard extends StatelessWidget {
                             item.summary,
                             maxLines: switch (density) {
                               FeedDensity.compact => 2,
-                              FeedDensity.standard => hasMedia ? 3 : 4,
-                              FeedDensity.comfortable => hasMedia ? 4 : 6,
+                              FeedDensity.standard =>
+                                hasMedia && !showMultiImageGrid ? 3 : 4,
+                              FeedDensity.comfortable =>
+                                hasMedia && !showMultiImageGrid ? 4 : 6,
                             },
                             overflow: TextOverflow.ellipsis,
                             style: Theme.of(context).textTheme.bodyMedium
@@ -617,20 +652,35 @@ class ListFeedCard extends StatelessWidget {
                       ],
                     ),
                   ),
-                  if (hasMedia) ...<Widget>[
+                  if (hasMedia && !showMultiImageGrid) ...<Widget>[
                     const SizedBox(width: 12),
                     SizedBox(
-                      width: 104,
+                      width: 108,
                       height: 92,
                       child: FeedMediaPreview(
                         item: item,
                         borderRadius: BorderRadius.circular(10),
                         maxDimension: 480,
+                        showSourceBadge: false,
+                        onTap:
+                            onOpenMedia != null &&
+                                item.media.first.kind == 'image'
+                            ? () => onOpenMedia!(imageItems.first, 0)
+                            : null,
                       ),
                     ),
                   ],
                 ],
               ),
+              if (showMultiImageGrid) ...<Widget>[
+                const SizedBox(height: 10),
+                FeedMediaGridStrip(
+                  media: imageItems,
+                  source: item.ref.source,
+                  onOpenMedia: onOpenMedia,
+                  height: density == FeedDensity.compact ? 94 : 112,
+                ),
+              ],
               const SizedBox(height: 12),
               Row(
                 children: <Widget>[

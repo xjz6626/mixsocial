@@ -258,7 +258,7 @@ void main() {
   testWidgets('content navigation leaves a pending filtered search intact', (
     tester,
   ) async {
-    final feed = xhsFeedScript.replaceAll('state.feed', 'state.search');
+    final feed = xhsSearchFeedScript('cats');
     final select = xhsSelectSearchFilterScript('排序依据', '最新');
     web.result = (script) => script == feed ? '{"items":[]}' : true;
     source.setSearchFilters(const XhsSearchFilters(sortBy: '最新'));
@@ -269,7 +269,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 1080));
     await search;
     await source.search('cats', cursor: '1');
-    expect(list.requests.single.path, '/search_result');
+    expect(list.requests.single.path, '/search_result/');
     expect(list.scripts.where((s) => s == select), hasLength(1));
     expect(detail.requests.single.path, '/explore/note');
     expect(detail.scripts, isEmpty);
@@ -465,10 +465,7 @@ void main() {
   testWidgets(
     'restored search session scrolls past page 1 instead of fast-returning stale generation',
     (tester) async {
-      final searchScript = xhsFeedScript.replaceAll(
-        'state.feed',
-        'state.search',
-      );
+      final searchScript = xhsSearchFeedScript('cats');
       var searchScrolls = 0;
       web.result = (script) {
         if (script == searchScript) {

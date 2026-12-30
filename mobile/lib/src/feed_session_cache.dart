@@ -46,7 +46,12 @@ class FeedSessionCache {
   void markSearch(String key) => _searchSession = key;
 
   void remember(FeedSnapshot snapshot) {
-    if (snapshot.items.isEmpty && snapshot.hidden.isEmpty) return;
+    if (snapshot.items.isEmpty &&
+        snapshot.hidden.isEmpty &&
+        snapshot.sourceErrors.isEmpty &&
+        snapshot.error == null) {
+      return;
+    }
     final key = sessionKey(
       snapshot.source,
       snapshot.channel,
@@ -97,13 +102,16 @@ class FeedSnapshot {
     required Map<SourceId, String> cursors,
     required Set<SourceId> more,
     required this.paginationError,
+    this.error,
+    Map<SourceId, String> sourceErrors = const <SourceId, String>{},
     required this.filters,
   }) : items = List.unmodifiable(items),
        hidden = List.unmodifiable(hidden),
        stalled = Set.unmodifiable(stalled),
        notices = List.unmodifiable(notices),
        cursors = Map.unmodifiable(cursors),
-       more = Set.unmodifiable(more);
+       more = Set.unmodifiable(more),
+       sourceErrors = Map.unmodifiable(sourceErrors);
 
   final XhsSearchFilters filters;
   final SourceId source;
@@ -118,6 +126,8 @@ class FeedSnapshot {
   final Map<SourceId, String> cursors;
   final Set<SourceId> more;
   final String? paginationError;
+  final String? error;
+  final Map<SourceId, String> sourceErrors;
 }
 
 /// Owns in-flight requests and pagination for the active feed. Only completed
@@ -215,6 +225,8 @@ class FeedSession {
         cursors: _nextCursors,
         more: _moreSources,
         paginationError: paginationError,
+        error: error,
+        sourceErrors: sourceErrors,
         filters: _filters,
       ),
     );
@@ -233,6 +245,8 @@ class FeedSession {
     _nextCursors = Map.of(saved.cursors);
     _moreSources = Set.of(saved.more);
     paginationError = saved.paginationError;
+    error = saved.error;
+    sourceErrors.addAll(saved.sourceErrors);
     if (saved.query.isNotEmpty) {
       _filters = saved.filters;
       xhs.setSearchFilters(saved.filters);

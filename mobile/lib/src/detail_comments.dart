@@ -12,6 +12,7 @@ import 'detail_media_gallery.dart';
 import 'detail_mutations.dart';
 import 'feed_widgets.dart';
 import 'models.dart';
+import 'profile_screen.dart';
 import 'relationship_actions.dart';
 import 'network_media.dart';
 import 'reading_preferences.dart';
@@ -209,10 +210,20 @@ class _DetailCommentsState extends State<DetailComments> {
   }
 
   void _openFloorReplies(FeedComment comment) {
-    Navigator.push<void>(
-      context,
-      MaterialPageRoute<void>(
-        builder: (_) => _FloorRepliesScreen(
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      showDragHandle: true,
+      clipBehavior: Clip.antiAlias,
+      builder: (_) => DraggableScrollableSheet(
+        initialChildSize: .82,
+        minChildSize: .45,
+        maxChildSize: .95,
+        expand: false,
+        snap: true,
+        builder: (_, scrollController) => _FloorRepliesScreen(
+          scrollController: scrollController,
           controller: widget.controller,
           contentRef: widget.item.ref,
           comment: comment,
@@ -353,7 +364,7 @@ class _DetailCommentsState extends State<DetailComments> {
                   canLike: canLike,
                   likeWorking: widget.likes.pending(id),
                   onLike: () => _likeComment(comment),
-                  onReply: () => widget.onReply!(comment),
+                  onReply: (target) => widget.onReply!(target),
                   readingPreferences: widget.readingPreferences,
                   repliesLabel: _loadingReplies.contains(id)
                       ? '正在加载…'
@@ -426,13 +437,99 @@ class _CommentTile extends StatelessWidget {
   final MixsocialController controller;
   final String originalPosterId;
   final bool canReply;
-  final VoidCallback onReply;
+  final ValueChanged<FeedComment> onReply;
   final VoidCallback? onOpenReplies;
   final String? repliesLabel;
   final bool canLike;
   final bool likeWorking;
   final VoidCallback? onLike;
   final ReadingPreferences readingPreferences;
+
+  Future<void> _showCommentActions(
+    BuildContext context, {
+    FeedComment? target,
+  }) async {
+    final selected = target ?? comment;
+    unawaited(HapticFeedback.selectionClick());
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (sheetContext) => SafeArea(
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              ListTile(
+                leading: const Icon(Icons.copy_rounded),
+                title: const Text('复制评论内容'),
+                onTap: () => Navigator.pop(sheetContext, 'copy'),
+              ),
+              ListTile(
+                leading: const Icon(Icons.format_quote),
+                title: const Text('复制带作者与楼层的引用'),
+                onTap: () => Navigator.pop(sheetContext, 'quote'),
+              ),
+              if (controller.supportsProfile(selected.ref.source) &&
+                  selected.author.ref.isIdentifiable)
+                ListTile(
+                  leading: const Icon(Icons.person_outline),
+                  title: const Text('查看作者主页'),
+                  onTap: () => Navigator.pop(sheetContext, 'profile'),
+                ),
+              if (canReply)
+                ListTile(
+                  leading: const Icon(Icons.reply_rounded),
+                  title: Text('回复 ${selected.author.name}'),
+                  onTap: () => Navigator.pop(sheetContext, 'reply'),
+                ),
+              if (hasAuthorIdentity(selected.author))
+                ListTile(
+                  leading: const Icon(Icons.manage_accounts_outlined),
+                  title: const Text('关注或屏蔽该作者'),
+                  onTap: () => Navigator.pop(sheetContext, 'author'),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!context.mounted || action == null) return;
+    if (action == 'copy' || action == 'quote') {
+      try {
+        await Clipboard.setData(
+          ClipboardData(
+            text: action == 'copy'
+                ? selected.body
+                : '${selected.author.name}${selected.floor > 0 ? '（${selected.floor}楼）' : ''}：${selected.body}',
+          ),
+        );
+      } catch (_) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(
+            context,
+          ).showSnackBar(const SnackBar(content: Text('复制失败，请重试')));
+        }
+        return;
+      }
+      if (context.mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('评论已复制')));
+      }
+    } else if (action == 'reply') {
+      onReply(selected);
+    } else if (action == 'profile') {
+      Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) =>
+              ProfileScreen(controller: controller, author: selected.author),
+        ),
+      );
+    } else if (action == 'author') {
+      await showAuthorActions(context, controller, selected.author);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -509,14 +606,19 @@ class _CommentTile extends StatelessWidget {
                   ],
                 ),
                 const SizedBox(height: 4),
-                SocialRichText(
-                  text: comment.body,
-                  source: comment.ref.source,
-                  style: TextStyle(
-                    fontSize: readingPreferences.fontSize,
-                    height: readingPreferences.lineHeight,
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: canReply ? () => onReply(comment) : null,
+                  onLongPress: () => _showCommentActions(context),
+                  child: SocialRichText(
+                    text: comment.body,
+                    source: comment.ref.source,
+                    style: TextStyle(
+                      fontSize: readingPreferences.fontSize,
+                      height: readingPreferences.lineHeight,
+                    ),
+                    onTopicTap: onTopicTap,
                   ),
-                  onTopicTap: onTopicTap,
                 ),
                 if (comment.media.isNotEmpty) ...<Widget>[
                   const SizedBox(height: 8),
@@ -550,13 +652,9 @@ class _CommentTile extends StatelessWidget {
                             Padding(
                               padding: const EdgeInsets.only(bottom: 5),
                               child: GestureDetector(
-                                onLongPress: hasAuthorIdentity(reply.author)
-                                    ? () => showAuthorActions(
-                                        context,
-                                        controller,
-                                        reply.author,
-                                      )
-                                    : null,
+                                onTap: canReply ? () => onReply(reply) : null,
+                                onLongPress: () =>
+                                    _showCommentActions(context, target: reply),
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: <Widget>[
@@ -662,7 +760,10 @@ class _CommentTile extends StatelessWidget {
                       ),
                     if (canReply) ...<Widget>[
                       const SizedBox(width: 12),
-                      TextButton(onPressed: onReply, child: const Text('回复')),
+                      TextButton(
+                        onPressed: () => onReply(comment),
+                        child: const Text('回复'),
+                      ),
                     ],
                   ],
                 ),
@@ -739,6 +840,7 @@ class _FloorRepliesScreen extends StatefulWidget {
     required this.onCommentLikeStatusChanged,
     required this.drafts,
     required this.readingPreferences,
+    this.scrollController,
   });
 
   final MixsocialController controller;
@@ -749,13 +851,15 @@ class _FloorRepliesScreen extends StatefulWidget {
   final ValueChanged<Object?> onCommentLikeStatusChanged;
   final CommentDraftStore drafts;
   final ReadingPreferences readingPreferences;
+  final ScrollController? scrollController;
 
   @override
   State<_FloorRepliesScreen> createState() => _FloorRepliesScreenState();
 }
 
 class _FloorRepliesScreenState extends State<_FloorRepliesScreen> {
-  final ScrollController _scrollController = ScrollController();
+  late final ScrollController _scrollController =
+      widget.scrollController ?? ScrollController();
   CommentLikes get _likes => widget.likes;
   late List<FeedComment> _replies = widget.controller.prepareComments(
     widget.comment.replies,
@@ -815,21 +919,24 @@ class _FloorRepliesScreenState extends State<_FloorRepliesScreen> {
   void initState() {
     super.initState();
     widget.controller.addListener(_relationshipsChanged);
-    _scrollController.addListener(() {
-      if (_error == null &&
-          _scrollController.hasClients &&
-          _scrollController.position.extentAfter < 420) {
-        unawaited(_loadMore());
-      }
-    });
+    _scrollController.addListener(_onScroll);
     unawaited(_load());
   }
 
   @override
   void dispose() {
     widget.controller.removeListener(_relationshipsChanged);
-    _scrollController.dispose();
+    _scrollController.removeListener(_onScroll);
+    if (widget.scrollController == null) _scrollController.dispose();
     super.dispose();
+  }
+
+  void _onScroll() {
+    if (_error == null &&
+        _scrollController.hasClients &&
+        _scrollController.position.extentAfter < 420) {
+      unawaited(_loadMore());
+    }
   }
 
   Future<void> _load() async {
@@ -991,7 +1098,7 @@ class _FloorRepliesScreenState extends State<_FloorRepliesScreen> {
     canLike: _canLikeComment,
     likeWorking: _likes.pending(comment.ref.id),
     onLike: () => _likeComment(comment),
-    onReply: () => _reply(comment),
+    onReply: _reply,
   );
 
   @override
@@ -1003,6 +1110,7 @@ class _FloorRepliesScreenState extends State<_FloorRepliesScreen> {
         .toList();
     return Scaffold(
       appBar: AppBar(
+        leading: const BackButton(),
         title: Text(
           widget.comment.floor > 0 ? '${widget.comment.floor}楼的回复' : '楼中楼回复',
         ),

@@ -32,7 +32,10 @@ class ForumPreferencesStore {
 
   Future<int> sortFor(String forum) async {
     final sorts = (await _read())['sorts'];
-    return sorts is Map && sorts[normalizeForumName(forum)] == 1 ? 1 : 0;
+    if (sorts is! Map) return 0;
+    final val = sorts[normalizeForumName(forum)];
+    if (val == 1 || val == 2) return val as int;
+    return 0;
   }
 
   Future<void> setPinned(String forum, bool value) => _change((data) {
@@ -47,7 +50,9 @@ class ForumPreferencesStore {
   });
 
   Future<void> setSort(String forum, int value) => _change((data) {
-    if (value != 0 && value != 1) throw ArgumentError('不支持的排序方式');
+    if (value != 0 && value != 1 && value != 2) {
+      throw ArgumentError('不支持的排序方式');
+    }
     final name = normalizeForumName(forum);
     if (name.isEmpty) throw ArgumentError('吧名不能为空');
     final sorts = Map<String, Object?>.from(

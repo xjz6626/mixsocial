@@ -59,6 +59,11 @@ class MixsocialCorePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     zhihu?.close()
                     zhihu = next
                 }
+                "zhihu.webCookieHeader" -> return readZhihuWebCookieHeader(result)
+                "zhihu.restoreWebCookies" -> return restoreZhihuWebCookies(
+                    arguments(call)["credential"]?.toString().orEmpty(),
+                    result,
+                )
                 "web.clearSession" -> return clearWebSession(arguments(call)["source"] as String, result)
                 "tieba.clearCredential" -> requireNotNull(tieba).clearCredential()
                 "zhihu.clearCredential" -> requireNotNull(zhihu).clearCredential()
@@ -212,6 +217,17 @@ class MixsocialCorePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     requestId,
                 )
             }
+            "tieba.followingForumDetails" -> {
+                followingForumDetailsWithRequest(
+                    requestId,
+                )
+            }
+            "tieba.followingAuthors" -> {
+                followingAuthorsWithRequest(
+                    requestId,
+                    arguments["cursor"]?.toString() ?: "",
+                )
+            }
             "tieba.follow" -> {
                 followWithRequest(
                     requestId,
@@ -302,6 +318,19 @@ class MixsocialCorePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     arguments["ref"]?.toString() ?: "{}",
                 )
             }
+            "zhihu.profile" -> {
+                profileWithRequest(
+                    requestId,
+                    arguments["ref"]?.toString() ?: "{}",
+                    arguments["cursor"]?.toString() ?: "",
+                )
+            }
+            "zhihu.followingAuthors" -> {
+                followingAuthorsWithRequest(
+                    requestId,
+                    arguments["cursor"]?.toString() ?: "",
+                )
+            }
             "zhihu.search" -> {
                 searchWithRequest(
                     requestId,
@@ -370,6 +399,52 @@ class MixsocialCorePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
     private fun arguments(call: MethodCall): Map<*, *> =
         call.arguments as? Map<*, *> ?: throw IllegalArgumentException("${call.method} requires arguments")
+
+    private fun readZhihuWebCookieHeader(result: MethodChannel.Result) {
+        try {
+            val manager = CookieManager.getInstance()
+            result.success(
+                zhihuCookies(manager.getCookie("https://www.zhihu.com/").orEmpty()).joinToString("; "),
+            )
+        } catch (_: Throwable) {
+            result.error("COOKIE_FAILED", "知乎网页登录凭据读取或恢复失败", null)
+        }
+    }
+
+    private fun restoreZhihuWebCookies(credential: String, result: MethodChannel.Result) {
+        try {
+            val manager = CookieManager.getInstance()
+            val cookies = zhihuCookies(credential)
+            require(cookies.size == 3) { "知乎网页登录凭据不完整" }
+            val engine = channel
+            var remaining = cookies.size
+            var accepted = true
+            for (cookie in cookies) {
+                val httpOnly = if (cookie.startsWith("z_c0=")) "; HttpOnly" else ""
+                manager.setCookie("https://www.zhihu.com/", "$cookie; Domain=.zhihu.com; Path=/; Secure$httpOnly") { success ->
+                    accepted = accepted && success
+                    remaining--
+                    if (remaining == 0) {
+                        manager.flush()
+                        if (attached && engine === channel) {
+                            if (accepted) result.success(null)
+                            else result.error("COOKIE_FAILED", "知乎网页登录凭据恢复失败", null)
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            result.error("COOKIE_FAILED", "知乎网页登录凭据读取或恢复失败", null)
+        }
+    }
+
+    private fun zhihuCookies(header: String): List<String> {
+        require(!header.contains('\r') && !header.contains('\n'))
+        val allowed = setOf("_xsrf", "d_c0", "z_c0")
+        return header.split(';').map { it.trim() }
+            .filter { it.substringBefore('=') in allowed && it.substringAfter('=', "").isNotEmpty() }
+            .distinctBy { it.substringBefore('=') }
+    }
 
     private fun errorCode(error: Throwable): String {
         val message = error.message.orEmpty().lowercase()

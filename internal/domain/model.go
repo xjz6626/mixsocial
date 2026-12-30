@@ -53,12 +53,31 @@ type ProfileRef struct {
 }
 
 type Author struct {
-	Ref       ProfileRef `json:"ref"`
-	Location  string     `json:"location,omitempty"`
-	ID        string     `json:"id"`
-	Name      string     `json:"name"`
-	Avatar    string     `json:"avatar,omitempty"`
-	Following bool       `json:"following,omitempty"`
+	Ref         ProfileRef `json:"ref"`
+	Location    string     `json:"location,omitempty"`
+	ID          string     `json:"id"`
+	Name        string     `json:"name"`
+	Avatar      string     `json:"avatar,omitempty"`
+	Description string     `json:"description,omitempty"`
+	Following   bool       `json:"following,omitempty"`
+}
+
+type AuthorPage struct {
+	Authors    []Author `json:"authors"`
+	NextCursor string   `json:"nextCursor,omitempty"`
+	HasMore    bool     `json:"hasMore"`
+}
+
+type FollowedForum struct {
+	ID        string `json:"id,omitempty"`
+	Name      string `json:"name"`
+	Avatar    string `json:"avatar,omitempty"`
+	Level     int    `json:"level,omitempty"`
+	LevelName string `json:"levelName,omitempty"`
+	Score     int64  `json:"score,omitempty"`
+	NextScore int64  `json:"nextScore,omitempty"`
+	Signed    bool   `json:"signed,omitempty"`
+	HotNum    int64  `json:"hotNum,omitempty"`
 }
 
 type Stats struct {

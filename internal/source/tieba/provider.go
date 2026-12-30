@@ -30,38 +30,40 @@ const (
 )
 
 type Config struct {
-	Client       *http.Client
-	Forums       []string
-	PageSize     int
-	RecommendURL string
-	FRSURL       string
-	PBURL        string
-	FloorURL     string
-	SearchURL    string
-	LoginURL     string
-	FollowURL    string
-	HotURL       string
-	ProfileURL   string
-	BrowserPath  string
-	SessionPath  string
+	Client        *http.Client
+	Forums        []string
+	PageSize      int
+	RecommendURL  string
+	FRSURL        string
+	PBURL         string
+	FloorURL      string
+	SearchURL     string
+	LoginURL      string
+	FollowURL     string
+	FollowListURL string
+	HotURL        string
+	ProfileURL    string
+	BrowserPath   string
+	SessionPath   string
 }
 
 type Provider struct {
-	client       providerClient
-	clientID     string
-	forums       []string
-	pageSize     int
-	recommendURL string
-	frsURL       string
-	pbURL        string
-	floorURL     string
-	searchURL    string
-	loginURL     string
-	followURL    string
-	hotURL       string
-	profileURL   string
-	browserPath  string
-	sessionPath  string
+	client        providerClient
+	clientID      string
+	forums        []string
+	pageSize      int
+	recommendURL  string
+	frsURL        string
+	pbURL         string
+	floorURL      string
+	searchURL     string
+	loginURL      string
+	followURL     string
+	followListURL string
+	hotURL        string
+	profileURL    string
+	browserPath   string
+	sessionPath   string
 
 	sessionMu    sync.RWMutex
 	session      sessionData
@@ -125,12 +127,22 @@ func New(config Config) *Provider {
 		}
 	}
 	p := &Provider{
-		profileURL: config.ProfileURL,
-		clientID:   fmt.Sprintf("wappc_%d_0", time.Now().UnixMilli()),
-		forums:     forums, pageSize: pageSize, recommendURL: config.RecommendURL, frsURL: frsURL, pbURL: pbURL, floorURL: floorURL,
-		searchURL: config.SearchURL,
-		loginURL:  config.LoginURL, followURL: config.FollowURL, hotURL: config.HotURL,
-		browserPath: config.BrowserPath, sessionPath: config.SessionPath, hotItems: make(map[string]domain.Item),
+		profileURL:    config.ProfileURL,
+		clientID:      fmt.Sprintf("wappc_%d_0", time.Now().UnixMilli()),
+		forums:        forums,
+		pageSize:      pageSize,
+		recommendURL:  config.RecommendURL,
+		frsURL:        frsURL,
+		pbURL:         pbURL,
+		floorURL:      floorURL,
+		searchURL:     config.SearchURL,
+		loginURL:      config.LoginURL,
+		followURL:     config.FollowURL,
+		followListURL: config.FollowListURL,
+		hotURL:        config.HotURL,
+		browserPath:   config.BrowserPath,
+		sessionPath:   config.SessionPath,
+		hotItems:      make(map[string]domain.Item),
 	}
 	p.client = providerClient{Client: client, provider: p}
 	if p.recommendURL == "" {
@@ -144,6 +156,9 @@ func New(config Config) *Provider {
 	}
 	if p.followURL == "" {
 		p.followURL = defaultFollowURL
+	}
+	if p.followListURL == "" {
+		p.followListURL = defaultFollowListURL
 	}
 	if p.hotURL == "" {
 		p.hotURL = defaultHotURL
@@ -192,6 +207,9 @@ func (p *Provider) Browse(ctx context.Context, channel source.Channel, cursor st
 	case source.ChannelFollowing:
 		if !p.hasSession() {
 			return domain.Page{}, fmt.Errorf("贴吧关注频道需要登录；切到贴吧来源后按 L 扫码，或按 B 导入 BDUSS")
+		}
+		if cursor == "authors" || strings.HasPrefix(cursor, "authors:") {
+			return p.feedFollowingAuthors(ctx, cursor)
 		}
 		followed, err := p.followedForumNames(ctx)
 		if err != nil {
@@ -336,14 +354,14 @@ func (p *Provider) Search(ctx context.Context, query, cursor string) (domain.Pag
 }
 
 // Forum reads one forum without changing the provider's configured home feed.
-// sortType follows the public FRS values: 0 orders by latest reply and 1 by
-// thread creation time.
+// sortType follows the public FRS values: 0 orders by latest reply, 1 by
+// thread creation time, and 2 requests the forum's good/digest threads (is_good=1).
 func (p *Provider) Forum(ctx context.Context, forum, cursor string, sortType int) (domain.Page, error) {
 	forum = strings.TrimSpace(strings.TrimSuffix(forum, "吧"))
 	if forum == "" {
 		return domain.Page{}, fmt.Errorf("请输入贴吧吧名")
 	}
-	if sortType != 1 {
+	if sortType != 1 && sortType != 2 {
 		sortType = 0
 	}
 	return p.searchForum(ctx, forum, cursor, sortType)
@@ -352,6 +370,12 @@ func (p *Provider) Forum(ctx context.Context, forum, cursor string, sortType int
 // FollowingForums returns the names used by the account's forum directory.
 func (p *Provider) FollowingForums(ctx context.Context) ([]string, error) {
 	return p.followedForumNames(ctx)
+}
+
+// FollowingForumDetails returns rich forum items (avatar, level, score, sign status)
+// from Tieba's forumGuide endpoint, matching TiebaLite's followed-forum directory.
+func (p *Provider) FollowingForumDetails(ctx context.Context) ([]domain.FollowedForum, error) {
+	return p.followedForums(ctx)
 }
 
 func (p *Provider) searchForum(ctx context.Context, forum, cursor string, sortType int) (domain.Page, error) {
@@ -492,6 +516,10 @@ func encodeThreadsRequest(forum string, page, size, sortType int) []byte {
 	data = appendString(data, 1, forum)
 	data = appendUint(data, 2, uint64(size))
 	data = appendUint(data, 3, uint64(size+5))
+	if sortType == 2 {
+		data = appendUint(data, 4, 1) // is_good = 1 (精华帖)
+		sortType = 0
+	}
 	if page > 1 {
 		data = appendUint(data, 15, uint64(page))
 	}
@@ -618,6 +646,12 @@ func decodeThread(encoded []byte, fallbackForum string) (domain.Item, error) {
 	var tags []string
 	if forum != "" {
 		tags = []string{forum + "吧"}
+	}
+	if firstUint(fields, 9) != 0 {
+		tags = append(tags, "置顶")
+	}
+	if firstUint(fields, 10) != 0 {
+		tags = append(tags, "精华")
 	}
 	return domain.Item{
 		Ref: domain.Ref{

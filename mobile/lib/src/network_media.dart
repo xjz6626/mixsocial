@@ -10,6 +10,20 @@ import 'source_diagnostics.dart';
 
 enum MediaImageQuality { thumbnail, detail, original }
 
+// A long screenshot needs enough pixels across its width to remain legible.
+// Android additionally enforces a total decoded-pixel budget.
+int galleryDecodeDimension(MediaItem media, {Size? decodedSize}) {
+  final width = media.width > 0
+      ? media.width.toDouble()
+      : decodedSize?.width ?? 0;
+  final height = media.height > 0
+      ? media.height.toDouble()
+      : decodedSize?.height ?? 0;
+  return width > 0 && height / width >= 2.35
+      ? (1200 * height / width).ceil().clamp(4096, 16384)
+      : 4096;
+}
+
 const String mediaUserAgent =
     'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 '
     '(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
@@ -65,6 +79,23 @@ String xhsOriginalImageUrl(String rawUrl) {
   return uri.replace(path: uri.path.substring(0, marker)).toString();
 }
 
+String zhihuOriginalImageUrl(String rawUrl) {
+  final normalized = normalizeMediaUrl(rawUrl);
+  final uri = mediaUri(normalized, preferHttps: true);
+  if (uri == null ||
+      !(uri.host == 'zhimg.com' || uri.host.endsWith('.zhimg.com'))) {
+    return normalized;
+  }
+  final upgradedPath = uri.path.replaceFirstMapped(
+    RegExp(
+      r'_(?:b|hd|l|qhd|xs|s|m|720w|1440w)\.(jpg|jpeg|png|webp|gif)$',
+      caseSensitive: false,
+    ),
+    (Match m) => '_r.${m.group(1)}',
+  );
+  return uri.replace(path: upgradedPath).toString();
+}
+
 List<String> mediaImageCandidates(
   MediaItem media,
   SourceId source,
@@ -80,6 +111,8 @@ List<String> mediaImageCandidates(
     if (preferPreview) preview,
     if (quality == MediaImageQuality.original && source == SourceId.xhs)
       xhsOriginalImageUrl(high),
+    if (quality == MediaImageQuality.original && source == SourceId.zhihu)
+      zhihuOriginalImageUrl(high),
     high,
     ...media.imageUrls.map(normalizeMediaUrl),
     if (!preferPreview) preview,
@@ -146,6 +179,7 @@ class _SourceNetworkImageState extends State<SourceNetworkImage> {
   late List<Uri> _uris;
   late Future<Uint8List> _bytes;
   int _candidate = 0;
+  int _retryVersion = 0;
   ImageStream? _stream;
   late final ImageStreamListener _sizeListener = ImageStreamListener(
     (info, _) {
@@ -317,11 +351,17 @@ class _SourceNetworkImageState extends State<SourceNetworkImage> {
                 label: widget.semanticLabel == null
                     ? '正在加载媒体'
                     : '正在加载${widget.semanticLabel}',
-                child: Center(
-                  child: Icon(
-                    Icons.image_outlined,
-                    size: 24,
-                    color: Theme.of(context).colorScheme.outlineVariant,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).colorScheme.surfaceContainerHighest
+                        .withValues(alpha: 0.45),
+                  ),
+                  child: Center(
+                    child: Icon(
+                      Icons.image_outlined,
+                      size: 22,
+                      color: Theme.of(context).colorScheme.outlineVariant,
+                    ),
                   ),
                 ),
               );
@@ -347,6 +387,7 @@ class _SourceNetworkImageState extends State<SourceNetworkImage> {
     );
     return _observe(
       Image(
+        key: ValueKey('${uris[index]}:$_retryVersion'),
         image: widget.fullResolution ? _zoomProvider(network) : network,
         width: widget.width,
         height: widget.height,
@@ -382,7 +423,10 @@ class _SourceNetworkImageState extends State<SourceNetworkImage> {
       label: '媒体加载失败，点按重试',
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: () => setState(() => _startLoad(evict: true)),
+        onTap: () => setState(() {
+          _retryVersion++;
+          _startLoad(evict: true);
+        }),
         child: Stack(
           fit: StackFit.expand,
           children: <Widget>[
@@ -645,7 +689,7 @@ class _NativeImageCache {
 
   static _NativeImageLoad acquire(Uri uri, SourceId source, int maxDimension) {
     final url = _url(source, uri);
-    final key = (url: url, dimension: maxDimension.clamp(256, 4096));
+    final key = (url: url, dimension: maxDimension.clamp(256, 16384));
     final cached = _values[url];
     if (cached != null && cached.dimension >= key.dimension) {
       _values.remove(url);
@@ -709,6 +753,35 @@ class MediaCacheInfo {
   static int get flutterBytes =>
       PaintingBinding.instance.imageCache.currentSizeBytes;
   static int get nativeEntries => _NativeImageCache._values.length;
+
+  /// Warms Android's encoded image cache using the same key as the viewer.
+  static Future<void> prefetchMedia(
+    MediaItem media,
+    SourceId source, {
+    MediaImageQuality quality = MediaImageQuality.original,
+    int maxDimension = 4096,
+  }) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    final candidates = mediaImageCandidates(media, source, quality);
+    final seen = <String>{};
+    final uris = candidates
+        .map((url) => mediaUri(url, preferHttps: true))
+        .whereType<Uri>()
+        .where((uri) => seen.add(uri.toString()))
+        .toList();
+    if (uris.isEmpty) return;
+    for (final uri in uris.take(2)) {
+      final load = _NativeImageCache.acquire(uri, source, maxDimension);
+      try {
+        await load.bytes;
+        return;
+      } catch (_) {
+        // Prefetch failures are non-fatal; actual view will retry on demand.
+      } finally {
+        load.release();
+      }
+    }
+  }
 
   static void clearMemory() {
     _NativeImageCache.clear();

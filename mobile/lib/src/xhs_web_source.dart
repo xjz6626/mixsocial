@@ -405,17 +405,22 @@ class XhsWebSource
         if (keyword.isEmpty) throw ArgumentError('请输入搜索词');
         final uri = Uri.https(
           'www.xiaohongshu.com',
-          '/search_result',
+          // The slashless endpoint redirects to HTTP on some deployments.
+          // Request the canonical HTTPS route directly.
+          '/search_result/',
           <String, String>{'keyword': keyword, 'source': 'web_explore_feed'},
         );
         final listKey = 'search:$keyword:${_searchFilters.key}';
+        final script = xhsSearchFeedScript(keyword);
         if (cursor.isEmpty || _activeListKey != listKey) {
           await _navigateList(uri);
+          // The SSR shell can finish before login checks, results and filter
+          // controls mount. Wait for the initial search before changing filters.
+          if (!_searchFilters.isDefault) await _waitForListJson(script);
           _activeListKey = listKey;
         }
         await _applySearchFilters();
         await _waitForList();
-        final script = xhsFeedScript.replaceAll('state.feed', 'state.search');
         return cursor.isNotEmpty
             ? _loadMoreFeed(
                 script,
@@ -423,7 +428,7 @@ class XhsWebSource
                 allowGenerationFastReturn: false,
               )
             : _scrollablePage(
-                FeedPage.decode(await _listSession.waitForJson(script)),
+                FeedPage.decode(await _waitForListJson(script)),
               );
       });
 
@@ -767,14 +772,18 @@ class XhsWebSource
   @override
   Future<void> follow(ProfileRef profile, bool value) => _write(() async {
     _requireXhsProfile(profile);
-    await _navigateDetail(_profileUri(profile));
-    var current = '';
-    for (var attempt = 0; attempt < 32; attempt++) {
-      current = await _detailSession.scriptString(
-        xhsFollowStateScript(profile.id),
-      );
-      if (current == 'true' || current == 'false') break;
-      await _delay(const Duration(milliseconds: 250));
+    var current = await _detailSession.scriptString(
+      xhsFollowStateScript(profile.id),
+    );
+    if (current != 'true' && current != 'false') {
+      await _navigateDetail(_profileUri(profile));
+      for (var attempt = 0; attempt < 32; attempt++) {
+        current = await _detailSession.scriptString(
+          xhsFollowStateScript(profile.id),
+        );
+        if (current == 'true' || current == 'false') break;
+        await _delay(const Duration(milliseconds: 250));
+      }
     }
     if (current != 'true' && current != 'false') {
       throw StateError('小红书关注状态尚未加载，请在网页检查登录或验证状态');
@@ -916,7 +925,7 @@ class XhsWebSource
     required String cursor,
     bool allowGenerationFastReturn = true,
   }) async {
-    final before = FeedPage.decode(await _listSession.waitForJson(script));
+    final before = FeedPage.decode(await _waitForListJson(script));
     final generation = _listGeneration;
     final parsedCursor = int.tryParse(cursor);
     final cursorGeneration = parsedCursor == null ? null : parsedCursor >>> 32;
@@ -933,7 +942,7 @@ class XhsWebSource
     await _listSession.runJavaScript(xhsLoadMoreFeedScript);
     for (var attempt = 0; attempt < 20; attempt++) {
       await _delay(const Duration(milliseconds: 250));
-      final page = FeedPage.decode(await _listSession.waitForJson(script));
+      final page = FeedPage.decode(await _waitForListJson(script));
       if (generation != _listGeneration) throw StateError('小红书列表已切换');
       if (!page.hasMore ||
           page.items.any(
@@ -1011,25 +1020,33 @@ class XhsWebSource
   }
 
   Future<void> _ensureSearchFilterPanel() async {
-    if (await _listSession.scriptBool(
-      "document.querySelector('div.filter-panel') !== null",
-    )) {
-      return;
-    }
-    if (!await _listSession.scriptBool(xhsOpenSearchFiltersScript)) {
-      throw StateError('小红书搜索页没有找到筛选入口');
-    }
+    var opened = false;
     for (var attempt = 0; attempt < 12; attempt++) {
       if (await _listSession.scriptBool(
         "document.querySelector('div.filter-panel') !== null",
       )) {
         return;
       }
+      if (!opened) {
+        opened = await _listSession.scriptBool(xhsOpenSearchFiltersScript);
+      }
       await _delay(const Duration(milliseconds: 200));
     }
-    throw StateError('小红书搜索筛选面板未打开');
+    throw StateError(opened ? '小红书搜索筛选面板未打开' : '小红书搜索页没有找到筛选入口');
   }
 
+  Future<String> _waitForListJson(String script, {int attempts = 24}) async {
+    final value = await _listSession.waitForJson(script, attempts: attempts);
+    final decoded = jsonDecode(value);
+    if (decoded is Map && decoded['sourceError'] != null) {
+      throw StateError(
+        decoded['sourceError'] == 'login'
+            ? '小红书搜索需要登录，请在官方网页登录后重试'
+            : '小红书搜索暂时不可用，请重试或打开官方网页查看',
+      );
+    }
+    return value;
+  }
   Uri _contentUri(ContentRef ref) => ref.url.isNotEmpty
       ? Uri.parse(ref.url)
       : Uri.https('www.xiaohongshu.com', '/explore/${ref.id}', <String, String>{

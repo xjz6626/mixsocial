@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'app_controller.dart';
 import 'design_system.dart';
+import 'following_screen.dart';
 import 'login_account_cards.dart';
 import 'login_webview_sheet.dart';
 import 'models.dart';
@@ -265,7 +266,6 @@ class _AccountScreenState extends State<AccountScreen> {
     }
     await controller.accountChanged(source);
   }
-
   Future<void> _importBduss() async {
     final credential = await promptTiebaBduss(context);
     if (credential == null || !mounted) return;
@@ -461,10 +461,27 @@ class _AccountScreenState extends State<AccountScreen> {
                           zhihuCard,
                         ],
                         const SizedBox(height: AppSpacing.xl),
-
                         SettingsPreferencesSection(
                           controller: widget.controller,
                           onTransferComplete: _refreshStatus,
+                        ),
+                        const SizedBox(height: AppSpacing.md),
+                        Card(
+                          child: ListTile(
+                            key: const Key('open-following-hub'),
+                            leading: const Icon(Icons.people_alt_outlined),
+                            title: const Text('我的关注'),
+                            subtitle: const Text('管理关注的作者与贴吧（含吧等级与经验）'),
+                            trailing: const Icon(Icons.chevron_right),
+                            onTap: () => Navigator.push<void>(
+                              context,
+                              MaterialPageRoute<void>(
+                                builder: (_) => FollowingHubScreen(
+                                  controller: widget.controller,
+                                ),
+                              ),
+                            ),
+                          ),
                         ),
                         const SizedBox(height: AppSpacing.lg),
                         Card(

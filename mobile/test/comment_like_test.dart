@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mixsocial_mobile/src/app_controller.dart';
 import 'package:mixsocial_mobile/src/detail_screen.dart';
@@ -55,6 +56,7 @@ class _Xhs implements XhsWebSource {
   @override
   Set<SourceCapability> get capabilities => <SourceCapability>{
     SourceCapability.commentLike,
+    SourceCapability.reply,
   };
 
   @override
@@ -80,6 +82,13 @@ class _Controller extends MixsocialController {
   FeedComment loadedComment = _root;
   Future<void> Function()? onLike;
   final List<(String, bool)> writes = <(String, bool)>[];
+  final List<(String, String)> replies = [];
+
+  @override
+  Future<void> reply(ContentRef ref, ContentRef target, String body) async {
+    expect(ref.id, 'note');
+    replies.add((target.id, body));
+  }
 
   @override
   Future<bool> isReadLater(FeedItem item) async => false;
@@ -123,7 +132,8 @@ Future<void> _show(WidgetTester tester, _Controller controller) async {
   await tester.pumpAndSettle();
 }
 
-Finder _button(String id) => find.byKey(ValueKey<String>('comment-like-$id'));
+Finder _button(String id) =>
+    find.byKey(ValueKey<String>('comment-like-$id')).last;
 
 Future<Object?> _runScript(String script, {String setup = ''}) async {
   final result = await Process.run('node', <String>[
@@ -304,6 +314,91 @@ void main() {
       controller = _Controller();
     });
     tearDown(() => controller.dispose());
+
+    testWidgets(
+      'nested comment actions fit landscape and quote the selected reply',
+      (tester) async {
+        tester.view.physicalSize = const Size(800, 400);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        var copied = '';
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        messenger.setMockMethodCallHandler(SystemChannels.platform, (
+          call,
+        ) async {
+          if (call.method == 'Clipboard.setData') {
+            copied = (call.arguments as Map)['text'] as String;
+          }
+          return null;
+        });
+        addTearDown(
+          () =>
+              messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+        );
+        await _show(tester, controller);
+        final child = find.text('回复者：楼中楼内容', findRichText: true);
+        await Scrollable.ensureVisible(tester.element(child), alignment: .3);
+        await tester.pumpAndSettle();
+        await tester.longPress(child);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        await tester.tap(find.text('复制带作者与楼层的引用'));
+        await tester.pumpAndSettle();
+        expect(copied, '回复者：楼中楼内容');
+        expect(controller.replies, isEmpty);
+      },
+    );
+
+    testWidgets('inline reply sends to the selected child comment', (
+      tester,
+    ) async {
+      await _show(tester, controller);
+      final child = find.text('回复者：楼中楼内容', findRichText: true);
+      await Scrollable.ensureVisible(tester.element(child), alignment: .3);
+      await tester.tap(child);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.text('回复 回复者'), findsOneWidget);
+      await tester.enterText(find.byKey(const Key('comment-input')), '给子评论的回复');
+      await tester.pump();
+      await tester.tap(find.text('发送'));
+      await tester.pumpAndSettle();
+      expect(controller.replies, [('reply', '给子评论的回复')]);
+    });
+
+    testWidgets('floor sheet expands and dismisses without moving the thread', (
+      tester,
+    ) async {
+      await _show(tester, controller);
+      await tester.ensureVisible(find.text('查看楼中楼'));
+      final original = tester
+          .widget<CustomScrollView>(find.byType(CustomScrollView))
+          .controller!
+          .offset;
+      await tester.tap(find.text('查看楼中楼'));
+      await tester.pumpAndSettle();
+      final sheet = find.byType(DraggableScrollableSheet);
+      final startHeight = tester.getSize(sheet).height;
+      final list = find.descendant(
+        of: sheet,
+        matching: find.byType(CustomScrollView),
+      );
+      await tester.drag(list, const Offset(0, -200));
+      await tester.pumpAndSettle();
+      expect(tester.getSize(sheet).height, greaterThan(startHeight));
+      await tester.drag(list, const Offset(0, 900));
+      await tester.pumpAndSettle();
+      expect(sheet, findsNothing);
+      expect(
+        tester
+            .widget<CustomScrollView>(find.byType(CustomScrollView))
+            .controller!
+            .offset,
+        original,
+      );
+    });
 
     testWidgets('waits for confirmation and disables duplicate taps', (
       tester,

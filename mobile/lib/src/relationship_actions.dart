@@ -99,7 +99,11 @@ Future<void> showAuthorActions(
   } else if (action == 'follow' || action == 'unfollow') {
     final value = action == 'follow';
     try {
-      final warning = await controller.follow(author.ref, value);
+      final warning = await controller.follow(
+        author.ref,
+        value,
+        author: author,
+      );
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(warning ?? (value ? '已关注' : '已取消关注'))),

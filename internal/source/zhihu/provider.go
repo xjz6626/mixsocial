@@ -317,6 +317,30 @@ func (p *Provider) Comments(ctx context.Context, ref domain.Ref, cursor string) 
 	return p.fetchComments(ctx, kind, ref.ID, cursor)
 }
 
+// FloorReplies reads nested child comments for one root comment on Zhihu.
+func (p *Provider) FloorReplies(ctx context.Context, ref domain.Ref, cursor string) (domain.CommentPage, error) {
+	if ref.Source != domain.SourceZhihu || strings.TrimSpace(ref.ID) == "" {
+		return domain.CommentPage{}, fmt.Errorf("知乎子评论引用无效")
+	}
+	kind := normalizedKind(firstNonEmpty(ref.Kind, ref.Token))
+	if kind == "" {
+		kind = "answer"
+	}
+	contentID := strings.TrimSpace(ref.ParentID)
+	if contentID == "" {
+		contentID = ref.ID
+	}
+	response, err := p.api.getMap(ctx, p.api.endpoints.APIV4+"/comment_v5/comment/"+url.PathEscape(ref.ID)+"/child_comment", url.Values{
+		"offset":   {cursor},
+		"limit":    {strconv.Itoa(max(p.pageSize, 20))},
+		"order_by": {"ts"},
+	})
+	if err != nil {
+		return domain.CommentPage{}, err
+	}
+	return childCommentPageFromResponse(response, kind, contentID, ref.ID, cursor), nil
+}
+
 func (p *Provider) Like(ctx context.Context, ref domain.Ref, value bool) error {
 	kind := normalizedKind(firstNonEmpty(ref.Kind, ref.Token))
 	if kind == "question" || kind == "" {

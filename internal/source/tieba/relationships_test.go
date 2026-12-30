@@ -39,7 +39,11 @@ func TestAuthorFollowProtocolAndState(t *testing.T) {
 					root, _ := parseFields(encoded)
 					data, _ := parseFields(firstBytes(root, 1))
 					common, _ := parseFields(firstBytes(data, 9))
-					if firstUint(data, 1) != 42 || firstString(common, 10) != "credential" || firstString(common, 11) != "tbs-token" {
+					targetUID := firstUint(data, 3)
+					if targetUID == 0 {
+						targetUID = firstUint(data, 1)
+					}
+					if targetUID != 42 || firstString(common, 10) != "credential" || firstString(common, 11) != "tbs-token" {
 						t.Fatal("profile query lost target or login identity")
 					}
 					uid := uint64(42)
@@ -49,7 +53,7 @@ func TestAuthorFollowProtocolAndState(t *testing.T) {
 					user := appendUint(nil, 2, uid)
 					user = appendString(user, 5, "tb.1.canonical-portrait?t=1700000000")
 					if state {
-						user = appendUint(user, 46, 1)
+						user = appendUint(user, 35, 1)
 					}
 					body = string(appendBytes(appendBytes(nil, 1, []byte{}), 2, appendBytes(nil, 1, user)))
 				} else {
@@ -213,5 +217,63 @@ func TestFollowRejectsInvalidTargetsAndLoggedOutSessions(t *testing.T) {
 		if p.Follow(context.Background(), ref, true) == nil {
 			t.Fatal("invalid author accepted")
 		}
+	}
+}
+
+func TestFollowingForumDetailsAndAuthorsAndFeed(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/c/f/forum/forumGuide":
+			body := `{"error_code":0,"like_forum":[{"forum_id":"101","forum_name":"golang","avatar":"http://tb.himg.baidu.com/sys/portrait/item/g1","level_id":12,"level_name":"大神","cur_score":1580,"levelup_score":2000,"is_sign":1,"hot_num":98000}],"like_forum_has_more":false}`
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+		case "/c/u/follow/followList":
+			_ = r.ParseForm()
+			verifyRelationshipSignature(t, r)
+			if r.Form.Get("uid") != "1" || r.Form.Get("BDUSS") != "credential" {
+				t.Fatalf("unexpected followList form: %v", r.Form)
+			}
+			body := `{"error_code":"0","follow_list":[{"id":42,"name":"gopher","name_show":"Go语言吧友","portrait":"tb.1.gopher?t=1","intro":"writing go"}],"has_more":1}`
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+		case "/c/u/user/profile":
+			user := appendUint(nil, 2, 42)
+			user = appendString(user, 3, "gopher")
+			user = appendString(user, 4, "Go语言吧友")
+			user = appendString(user, 5, "tb.1.gopher")
+			user = appendUint(user, 46, 1)
+			post := appendUint(nil, 2, 9001)
+			post = appendUint(post, 5, 1720000000)
+			post = appendString(post, 6, "golang")
+			post = appendString(post, 7, "Go 1.24 体验")
+			data := appendBytes(nil, 1, user)
+			data = appendBytes(data, 4, post)
+			root := appendBytes(appendBytes(nil, 1, []byte{}), 2, data)
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(string(root)))}, nil
+		default:
+			t.Fatalf("unexpected path %s", r.URL.Path)
+			return nil, nil
+		}
+	})}
+	p := New(Config{Client: client})
+	p.session = sessionData{BDUSS: "credential", TBS: "tbs-token", UserID: "1"}
+
+	forums, err := p.FollowingForumDetails(context.Background())
+	if err != nil || len(forums) != 1 {
+		t.Fatalf("FollowingForumDetails err=%v len=%d", err, len(forums))
+	}
+	if forums[0].Name != "golang" || forums[0].Level != 12 || forums[0].LevelName != "大神" || !forums[0].Signed || forums[0].Score != 1580 {
+		t.Fatalf("unexpected forum details: %+v", forums[0])
+	}
+
+	authorsPage, err := p.FollowingAuthors(context.Background(), "1")
+	if err != nil || len(authorsPage.Authors) != 1 || !authorsPage.HasMore || authorsPage.NextCursor != "2" {
+		t.Fatalf("FollowingAuthors err=%v page=%+v", err, authorsPage)
+	}
+	if authorsPage.Authors[0].Name != "Go语言吧友" || authorsPage.Authors[0].Description != "writing go" || authorsPage.Authors[0].Ref.Token != "tb.1.gopher" {
+		t.Fatalf("unexpected author: %+v", authorsPage.Authors[0])
+	}
+
+	feedPage, err := p.Browse(context.Background(), "following", "authors")
+	if err != nil || len(feedPage.Items) != 1 || feedPage.Items[0].Title != "Go 1.24 体验" {
+		t.Fatalf("Browse following authors err=%v page=%+v", err, feedPage)
 	}
 }

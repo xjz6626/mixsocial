@@ -87,6 +87,21 @@ class MixsocialCore {
         '[]';
   }
 
+  static Future<String> followingForumDetailsTieba() async {
+    return (await _invoke<String>(
+          'tieba.followingForumDetails',
+          const <String, Object>{},
+        )) ??
+        '[]';
+  }
+
+  static Future<String> followingAuthorsTieba({String cursor = ''}) async {
+    return (await _invoke<String>('tieba.followingAuthors', <String, Object>{
+          'cursor': cursor,
+        })) ??
+        '{"authors":[]}';
+  }
+
   static Future<void> followTieba(String refJson, bool value) =>
       _invoke<void>('tieba.follow', {'ref': refJson, 'value': value});
 
@@ -171,6 +186,14 @@ class MixsocialCore {
       })) ??
       '{"items":[]}';
 
+  static Future<String> zhihuWebCookieHeader() async =>
+      (await _channel.invokeMethod<String>('zhihu.webCookieHeader')) ?? '';
+
+  static Future<void> restoreZhihuWebCookies(String credential) =>
+      _channel.invokeMethod<void>('zhihu.restoreWebCookies', {
+        'credential': credential,
+      });
+
   static Future<String> zhihuDetail(String refJson) async =>
       (await _invoke<String>('zhihu.detail', <String, Object>{
         'ref': refJson,
@@ -201,6 +224,22 @@ class MixsocialCore {
 
   static Future<String> followingZhihu(String refJson) async =>
       (await _invoke<String>('zhihu.following', {'ref': refJson})) ?? '{}';
+
+  static Future<String> profileZhihu(
+    String refJson, {
+    String cursor = '',
+  }) async =>
+      (await _invoke<String>('zhihu.profile', <String, Object>{
+        'ref': refJson,
+        'cursor': cursor,
+      })) ??
+      '{}';
+
+  static Future<String> followingAuthorsZhihu({String cursor = ''}) async =>
+      (await _invoke<String>('zhihu.followingAuthors', <String, Object>{
+        'cursor': cursor,
+      })) ??
+      '{"authors":[]}';
 
   static Future<void> commentZhihu(String refJson, String body) =>
       _invoke<void>('zhihu.comment', <String, Object>{

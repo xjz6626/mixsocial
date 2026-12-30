@@ -145,7 +145,7 @@ void main() {
     'search pagination retry resumes confirmed filters within its next deadline',
     (tester) async {
       web.autoFinish = false;
-      final feed = xhsFeedScript.replaceAll('state.feed', 'state.search');
+      final feed = xhsSearchFeedScript('cats');
       web.result = (script) {
         if (script != feed) return true;
         return jsonEncode({

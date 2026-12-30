@@ -67,7 +67,11 @@ class _Controller extends MixsocialController {
   }) async => onProfile == null ? _page('笔记') : onProfile!(section, cursor);
 
   @override
-  Future<String?> follow(ProfileRef profile, bool value) async {
+  Future<String?> follow(
+    ProfileRef profile,
+    bool value, {
+    Author? author,
+  }) async {
     followCalls++;
     return await onFollow?.call(value);
   }

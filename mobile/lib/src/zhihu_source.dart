@@ -14,24 +14,26 @@ class ZhihuSource
         FeedSource,
         ContentInteractor,
         ThreadPageReader,
+        ProfileReader,
         RelationshipInteractor,
-        RelationshipStateReader {
+        RelationshipStateReader,
+        FollowingAuthorsReader {
   ZhihuSource._(this._secureStorage, {this.enabled = true});
 
   static const _credentialKey = 'zhihu.cookie';
   static final _webCookieDomains = <Uri>[
     Uri.parse('https://www.zhihu.com/'),
     Uri.parse('https://zhihu.com/'),
-    Uri.parse('https://api.zhihu.com/'),
   ];
 
   final FlutterSecureStorage _secureStorage;
   final bool enabled;
+  int? _repairGeneration;
   late final _session = CredentialSession(
     source: id,
     storage: _secureStorage,
     key: _credentialKey,
-    login: MixsocialCore.loginZhihu,
+    login: _loginNative,
     clear: MixsocialCore.clearZhihuCredential,
     maxLength: 65536,
     loginStatus: MixsocialCore.zhihuLoginStatus,
@@ -50,10 +52,49 @@ class ZhihuSource
     await MixsocialCore.configureZhihu();
     // Restoring the cookie includes remote validation. Keep it behind source
     // operations so cached content and navigation can render immediately.
-    source._startup = source._session.check();
+    source._startup = source._restoreStoredSession();
     return source;
   }
 
+  Future<void> _restoreStoredSession() async {
+    final generation = _session.generation;
+    _repairGeneration = generation;
+    try {
+      await _session.check();
+    } finally {
+      if (_repairGeneration == generation) _repairGeneration = null;
+    }
+  }
+
+  Future<String> _loginNative(String credential) async {
+    final generation = _session.generation;
+    final repair = _repairGeneration == generation;
+    var effective = credential;
+    if (repair && _zhihuCookieValues(credential).containsKey('z_c0')) {
+      try {
+        effective = zhihuCredentialForSameAccount(
+          credential,
+          await MixsocialCore.zhihuWebCookieHeader().timeout(
+            const Duration(milliseconds: 500),
+          ),
+        );
+      } catch (_) {
+        // WebView may be unavailable; keep the saved credential intact.
+      }
+    }
+    final response = await MixsocialCore.loginZhihu(effective);
+    if (repair &&
+        effective != credential &&
+        generation == _session.generation) {
+      final status = TiebaSessionStatus.fromResponse(
+        mapOf(jsonDecode(response)),
+      );
+      if (status.verified) {
+        await _secureStorage.write(key: _credentialKey, value: effective);
+      }
+    }
+    return response;
+  }
   @override
   SourceId get id => SourceId.zhihu;
 
@@ -171,6 +212,53 @@ class ZhihuSource
   }
 
   @override
+  Future<ProfilePage> profile(
+    ProfileRef profile, {
+    ProfileSection section = ProfileSection.notes,
+    String cursor = '',
+  }) async {
+    _requireEnabled();
+    if (profile.source != SourceId.zhihu || !profile.isIdentifiable) {
+      throw ArgumentError('无效的知乎作者引用');
+    }
+    if (section != ProfileSection.notes) {
+      throw StateError('知乎主页当前提供公开回答动态；收藏夹与赞同记录请到官方网页查看');
+    }
+    await _startup;
+    try {
+      return ProfilePage.decode(
+        await MixsocialCore.profileZhihu(
+          jsonEncode(profile.toJson()),
+          cursor: cursor,
+        ),
+      );
+    } catch (error) {
+      sourceDiagnostics.record(SourceId.zhihu, '作者主页', error);
+      throw StateError(SourceFailure.from(error).message);
+    }
+  }
+
+  @override
+  Future<AuthorPage> followingAuthors({String cursor = ''}) async {
+    _requireEnabled();
+    await _startup;
+    return AuthorPage.decode(
+      await MixsocialCore.followingAuthorsZhihu(cursor: cursor),
+      source: SourceId.zhihu,
+    );
+  }
+
+  Future<Author> currentProfile() async {
+    final status = await checkLogin();
+    if (!status.verified) throw StateError(status.label);
+    return Author(
+      ref: ProfileRef(source: SourceId.zhihu, id: status.userId),
+      id: status.userId,
+      name: status.username.isEmpty ? '我的知乎主页' : status.username,
+    );
+  }
+
+  @override
   Future<void> favorite(ContentRef ref, bool value) async {
     throw StateError('知乎暂不支持选择收藏夹；可使用本地收藏');
   }
@@ -212,13 +300,28 @@ class ZhihuSource
   }) async {
     _requireEnabled();
     final generation = _session.generation;
-    final manager = WebViewCookieManager();
-    final groups = await Future.wait<List<WebViewCookie>>(
-      _webCookieDomains.map((Uri domain) => manager.getCookies(domain: domain)),
-    );
-    final credential = zhihuCredentialFromCookies(
-      groups.expand((items) => items),
-    );
+    // Read the raw Android header: webview_flutter's getCookies currently
+    // truncates values containing '=' (including Zhihu's d_c0). Fall back to
+    // WebViewCookieManager when the native header is unavailable.
+    String? credential;
+    try {
+      credential = zhihuCredentialFromCookieHeader(
+        await MixsocialCore.zhihuWebCookieHeader(),
+      );
+    } catch (_) {
+      // Fall through to WebViewCookieManager below.
+    }
+    if (credential == null) {
+      final manager = WebViewCookieManager();
+      final groups = await Future.wait<List<WebViewCookie>>(
+        _webCookieDomains.map(
+          (Uri domain) => manager.getCookies(domain: domain),
+        ),
+      );
+      credential = zhihuCredentialFromCookies(
+        groups.expand((items) => items),
+      );
+    }
     if (credential == null || generation != _session.generation) return false;
     await loginWithCredential(credential, onRevoked: onRevoked);
     return true;
@@ -249,22 +352,9 @@ class ZhihuSource
       throw ArgumentError('无效的知乎作者引用');
     }
     final credential = await _session.interactionCredential();
-    final cookies = WebViewCookieManager();
-    for (final part in credential.split(';')) {
-      final separator = part.indexOf('=');
-      if (separator <= 0) continue;
-      final name = part.substring(0, separator).trim();
-      final value = part.substring(separator + 1).trim();
-      if (name.isEmpty || value.isEmpty) continue;
-      await cookies.setCookie(
-        WebViewCookie(
-          name: name,
-          value: value,
-          domain: '.zhihu.com',
-          path: '/',
-        ),
-      );
-    }
+    // Preserve literal '=', '+', '%' and quotes when returning the session
+    // to the browser; the generic WebView setter URL-encodes cookie values.
+    await MixsocialCore.restoreZhihuWebCookies(credential);
     final supplied = Uri.tryParse(ref.url);
     final uri =
         supplied != null &&
@@ -328,4 +418,40 @@ String? zhihuCredentialFromCookies(Iterable<WebViewCookie> cookies) {
     'd_c0=${values['d_c0']}',
     'z_c0=${values['z_c0']}',
   ].join('; ');
+}
+
+Map<String, String> _zhihuCookieValues(String header) {
+  final values = <String, String>{};
+  if (header.contains(RegExp(r'[\r\n]'))) return values;
+  for (final part in header.split(';')) {
+    final separator = part.indexOf('=');
+    if (separator <= 0) continue;
+    final name = part.substring(0, separator).trim();
+    final value = part.substring(separator + 1).trim();
+    if (const {'_xsrf', 'd_c0', 'z_c0'}.contains(name) && value.isNotEmpty) {
+      values[name] = value;
+    }
+  }
+  return values;
+}
+
+String? zhihuCredentialFromCookieHeader(String header) =>
+    zhihuCredentialFromCookies(
+      _zhihuCookieValues(header).entries.map(
+        (entry) => WebViewCookie(
+          name: entry.key,
+          value: entry.value,
+          domain: '.zhihu.com',
+        ),
+      ),
+    );
+
+/// Repair older truncated device cookies only for the exact saved login ticket.
+/// A different account in the shared browser must never replace the app account.
+String zhihuCredentialForSameAccount(String stored, String webHeader) {
+  final web = zhihuCredentialFromCookieHeader(webHeader);
+  if (web == null) return stored;
+  final savedValues = _zhihuCookieValues(stored);
+  final webValues = _zhihuCookieValues(web);
+  return savedValues['z_c0'] == webValues['z_c0'] ? web : stored;
 }

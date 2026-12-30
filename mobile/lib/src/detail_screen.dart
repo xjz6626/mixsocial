@@ -14,13 +14,14 @@ import 'detail_media_gallery.dart';
 import 'detail_mutations.dart';
 import 'forum_screen.dart';
 import 'models.dart';
-import 'relationship_actions.dart';
 import 'profile_screen.dart';
 import 'reading_preferences.dart';
 import 'reading_state_store.dart';
+import 'relationship_actions.dart';
 import 'source_diagnostics.dart';
+import 'structured_body.dart';
 
-export 'detail_media_gallery.dart' show MediaPreviewScreen;
+export 'media_preview_screen.dart';
 
 class DetailScreen extends StatefulWidget {
   const DetailScreen({
@@ -61,6 +62,7 @@ class _DetailScreenState extends State<DetailScreen> {
   bool _restoringPosition = true;
   bool _completed = false;
   bool _adDismissed = false;
+  bool _showBackToTop = false;
   String _pageCursor = '';
   int _currentPage = 1;
   int _totalPages = 0;
@@ -164,6 +166,12 @@ class _DetailScreenState extends State<DetailScreen> {
   }
 
   void _loadMoreNearEnd() {
+    if (_scrollController.hasClients) {
+      final shouldShowTop = _scrollController.offset > 680;
+      if (shouldShowTop != _showBackToTop && mounted) {
+        setState(() => _showBackToTop = shouldShowTop);
+      }
+    }
     if (!_restoringPosition &&
         _paginationError == null &&
         _error == null &&
@@ -325,7 +333,8 @@ class _DetailScreenState extends State<DetailScreen> {
   void _scheduleReadingSave({bool force = false}) {
     if (_restoringPosition || _loading || _detail == null) return;
     final now = DateTime.now();
-    if (!force && _lastReadingSave != null &&
+    if (!force &&
+        _lastReadingSave != null &&
         now.difference(_lastReadingSave!).inMilliseconds < 700) {
       return;
     }
@@ -656,7 +665,11 @@ class _DetailScreenState extends State<DetailScreen> {
     final value = !_following;
     await _runAction(
       () async {
-        final warning = await widget.controller.follow(_item.author.ref, value);
+        final warning = await widget.controller.follow(
+          _item.author.ref,
+          value,
+          author: _item.author,
+        );
         if (!mounted) return;
         setState(() => _following = value);
         showDetailMessage(context, warning ?? (value ? '已关注' : '已取消关注'));
@@ -706,8 +719,28 @@ class _DetailScreenState extends State<DetailScreen> {
     widget.controller.requestSearchNavigation(SourceId.xhs, topic);
   }
 
-  void _openImage(MediaItem media) =>
-      openDetailImage(context, _item.ref.source, media, _item.media);
+  List<MediaItem> _allBodyImages(FeedDetail? detail) {
+    final seen = <String>{};
+    final htmlImages = detail == null || detail.contentHtml.isEmpty
+        ? const <MediaItem>[]
+        : parseReadingBlocks(detail.contentHtml)
+              .where((block) => block.kind == 'image' && block.media != null)
+              .map((block) => block.media!)
+              .toList();
+    return <MediaItem>[
+          ...htmlImages,
+          ..._item.media.where((m) => m.kind != 'video'),
+        ]
+        .where((m) => m.fullImageUrl.isNotEmpty && seen.add(m.fullImageUrl))
+        .toList();
+  }
+
+  void _openImage(MediaItem media) => openDetailImage(
+    context,
+    _item.ref.source,
+    media,
+    _allBodyImages(_detail),
+  );
 
   Future<void> _toggleLocalSave() => _runAction(() async {
     await widget.controller.setLocalSaved(
@@ -723,7 +756,7 @@ class _DetailScreenState extends State<DetailScreen> {
       _scrollController.animateTo(
         0,
         duration: const Duration(milliseconds: 280),
-        curve: Curves.easeOut,
+        curve: Curves.easeOutCubic,
       ),
     );
   }
@@ -900,110 +933,117 @@ class _DetailScreenState extends State<DetailScreen> {
         child: NotificationListener<ScrollEndNotification>(
           onNotification: _onScrollEnd,
           child: CustomScrollView(
-          controller: _scrollController,
-          physics: const AlwaysScrollableScrollPhysics(),
-          slivers: <Widget>[
-            if (_loading)
-              const SliverToBoxAdapter(
-                child: LinearProgressIndicator(minHeight: 2),
-              ),
-            if (_error != null && detail == null)
-              SliverFillRemaining(
-                hasScrollBody: false,
-                child: _DetailFailure(
-                  error: safeSourceMessage(_error!),
-                  onRetry: _load,
+            controller: _scrollController,
+            physics: const AlwaysScrollableScrollPhysics(),
+            slivers: <Widget>[
+              if (_loading)
+                const SliverToBoxAdapter(
+                  child: LinearProgressIndicator(minHeight: 2),
                 ),
-              )
-            else ...<Widget>[
-              if (_error != null)
-                SliverToBoxAdapter(
-                  child: DetailInlineLoadFailure(
-                    message: '刷新失败：${safeSourceMessage(_error!)}',
-                    onRetry: _loading ? null : _load,
+              if (_error != null && detail == null)
+                SliverFillRemaining(
+                  hasScrollBody: false,
+                  child: _DetailFailure(
+                    error: safeSourceMessage(_error!),
+                    onRetry: _load,
                   ),
-                ),
-              if (_item.media.isNotEmpty &&
-                  (detail?.contentHtml.isEmpty ?? true))
-                SliverToBoxAdapter(
-                  child: DetailMediaGallery(
-                    item: _item,
-                    onOpenImage: _openImage,
-                    onOpenVideo: (MediaItem media) => Navigator.push<void>(
-                      context,
-                      MaterialPageRoute<void>(
-                        builder: (_) => DetailVideoScreen(
-                          controller: widget.controller,
-                          item: _item,
-                          media: media,
+                )
+              else ...<Widget>[
+                if (_error != null)
+                  SliverToBoxAdapter(
+                    child: DetailInlineLoadFailure(
+                      message: '刷新失败：${safeSourceMessage(_error!)}',
+                      onRetry: _loading ? null : _load,
+                    ),
+                  ),
+                if (_item.media.isNotEmpty &&
+                    (detail?.contentHtml.isEmpty ?? true))
+                  SliverToBoxAdapter(
+                    child: DetailMediaGallery(
+                      item: _item,
+                      onOpenImage: _openImage,
+                      onOpenVideo: (MediaItem media) => Navigator.push<void>(
+                        context,
+                        MaterialPageRoute<void>(
+                          builder: (_) => DetailVideoScreen(
+                            controller: widget.controller,
+                            item: _item,
+                            media: media,
+                          ),
                         ),
                       ),
                     ),
                   ),
+                if (detail != null && !_adDismissed)
+                  SliverToBoxAdapter(child: _adBanner(detail)),
+                SliverToBoxAdapter(
+                  child: DetailHeader(
+                    item: _item,
+                    body: detail?.body ?? _item.summary,
+                    contentHtml: detail?.contentHtml ?? '',
+                    showMedia: !widget.controller.hideMedia,
+                    onImage: _openImage,
+                    following: _following,
+                    canFollow: _canFollow,
+                    working: _working,
+                    onFollow: _follow,
+                    onForumTap: _openForum,
+                    onAuthorTap: _openProfile,
+                    canOpenProfile:
+                        widget.controller.supportsProfile(
+                          _item.author.ref.source,
+                        ) &&
+                        _item.author.ref.id.isNotEmpty,
+                    onTopicTap: _openTopic,
+                    readingPreferences: _readingPreferences,
+                  ),
                 ),
-              if (detail != null && !_adDismissed)
-                SliverToBoxAdapter(child: _adBanner(detail)),
-              SliverToBoxAdapter(
-                child: DetailHeader(
-                  item: _item,
-                  body: detail?.body ?? _item.summary,
-                  contentHtml: detail?.contentHtml ?? '',
-                  showMedia: !widget.controller.hideMedia,
-                  onImage: _openImage,
-                  following: _following,
-                  canFollow: _canFollow,
-                  working: _working,
-                  onFollow: _follow,
-                  onForumTap: _openForum,
-                  onAuthorTap: _openProfile,
-                  canOpenProfile:
-                      widget.controller.supportsProfile(
-                        _item.author.ref.source,
-                      ) &&
-                      _item.author.ref.id.isNotEmpty,
-                  onTopicTap: _openTopic,
-                  readingPreferences: _readingPreferences,
-                ),
-              ),
-
-              if (_item.ref.source == SourceId.zhihu)
-                DetailAnswers(
-                  key: ObjectKey(detail),
+                if (_item.ref.source == SourceId.zhihu)
+                  DetailAnswers(
+                    key: ObjectKey(detail),
+                    controller: widget.controller,
+                    item: _item,
+                    detail: detail,
+                    onOpen: _openAnswer,
+                  ),
+                DetailComments(
                   controller: widget.controller,
                   item: _item,
-                  detail: detail,
-                  onOpen: _openAnswer,
+                  comments: _comments,
+                  likes: _likes,
+                  drafts: _drafts,
+                  generation: _requestGeneration,
+                  anchorKey: (id) =>
+                      _commentKeys.putIfAbsent(id, () => GlobalKey()),
+                  loading: _loading,
+                  loadingMore: _loadingMore,
+                  hasMore: _hasMore,
+                  paginationError: _paginationError,
+                  currentPage: _currentPage,
+                  totalPages: _totalPages,
+                  previousCount: _previousReading?.replyCount ?? 0,
+                  onlyOriginalPoster: _onlyOriginalPoster,
+                  reverse: _reverse,
+                  readingPreferences: _readingPreferences,
+                  onChoosePage: _choosePage,
+                  onLoadMore: _loadMore,
+                  onReply: _canReply && !_working
+                      ? (comment) => _composeAndSend(target: comment)
+                      : null,
                 ),
-              DetailComments(
-                controller: widget.controller,
-                item: _item,
-                comments: _comments,
-                likes: _likes,
-                drafts: _drafts,
-                generation: _requestGeneration,
-                anchorKey: (id) =>
-                    _commentKeys.putIfAbsent(id, () => GlobalKey()),
-                loading: _loading,
-                loadingMore: _loadingMore,
-                hasMore: _hasMore,
-                paginationError: _paginationError,
-                currentPage: _currentPage,
-                totalPages: _totalPages,
-                previousCount: _previousReading?.replyCount ?? 0,
-                onlyOriginalPoster: _onlyOriginalPoster,
-                reverse: _reverse,
-                readingPreferences: _readingPreferences,
-                onChoosePage: _choosePage,
-                onLoadMore: _loadMore,
-                onReply: _canReply && !_working
-                    ? (comment) => _composeAndSend(target: comment)
-                    : null,
-              ),
+              ],
             ],
-          ],
+          ),
         ),
       ),
-      ),
+      floatingActionButton: _showBackToTop
+          ? FloatingActionButton.small(
+              key: const Key('detail-back-to-top-fab'),
+              tooltip: '返回顶部',
+              onPressed: _scrollToTop,
+              child: const Icon(Icons.vertical_align_top_rounded),
+            )
+          : null,
       bottomNavigationBar: DetailActionBar(
         item: _item,
         working: _working,

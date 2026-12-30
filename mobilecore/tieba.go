@@ -124,6 +124,26 @@ func (t *Tieba) FollowingForumsWithRequest(requestID string) (string, error) {
 	return encode(forums, err)
 }
 
+func (t *Tieba) FollowingForumDetailsWithRequest(requestID string) (string, error) {
+	op, err := t.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	forums, err := op.provider.FollowingForumDetails(op.ctx)
+	return encode(forums, err)
+}
+
+func (t *Tieba) FollowingAuthorsWithRequest(requestID, cursor string) (string, error) {
+	op, err := t.requests.acquire(requestID, read)
+	if err != nil {
+		return "", err
+	}
+	defer op.finish()
+	page, err := op.provider.FollowingAuthors(op.ctx, cursor)
+	return encode(page, err)
+}
+
 func (t *Tieba) FollowWithRequest(requestID, refJSON string, value bool) error {
 	ref, err := relationshipRef(refJSON, domain.SourceTieba)
 	if err != nil {

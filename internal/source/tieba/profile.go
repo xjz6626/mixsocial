@@ -42,14 +42,22 @@ func (p *Provider) Profile(ctx context.Context, ref domain.ProfileRef, cursor st
 			return ProfilePage{}, fmt.Errorf("无效的用户主页页码")
 		}
 	}
-	var data []byte
-	data = appendUint(data, 1, uid)
-	data = appendUint(data, 2, 1)
-	data = appendUint(data, 6, uint64(pn))
 	session, err := p.sessionSnapshot()
 	if err != nil {
 		return ProfilePage{}, err
 	}
+	var data []byte
+	selfUID, _ := strconv.ParseUint(session.UserID, 10, 63)
+	if selfUID != 0 && selfUID != uid {
+		data = appendUint(data, 1, selfUID)
+		data = appendUint(data, 2, 1)
+		data = appendUint(data, 3, uid)
+		data = appendUint(data, 4, 1)
+	} else {
+		data = appendUint(data, 1, uid)
+		data = appendUint(data, 2, 1)
+	}
+	data = appendUint(data, 6, uint64(pn))
 	common := encodeCommon()
 	common = appendString(common, 10, session.BDUSS)
 	common = appendString(common, 11, session.TBS)
@@ -97,7 +105,7 @@ func decodeProfileResponse(body []byte, ref domain.ProfileRef, page int) (Profil
 	author.Ref = ref
 	result := ProfilePage{Ref: ref, Name: author.Name, Avatar: author.Avatar,
 		Description: firstString(user, 34), Location: firstString(user, 127), Items: []domain.Item{}}
-	following := firstUint(user, 46) != 0
+	following := firstUint(user, 35) != 0 || firstUint(user, 46) != 0
 	result.Following = &following
 	for _, stat := range []struct {
 		name  string

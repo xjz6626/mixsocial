@@ -142,6 +142,7 @@ void main() {
     () async {
       final tieba = await TiebaSource.create();
       final zhihu = await ZhihuSource.create();
+      await Future.wait([tieba.checkLogin(), zhihu.checkLogin()]);
       calls.clear();
       await expectLater(
         tieba.follow(const ProfileRef(source: SourceId.zhihu, id: '42'), true),

@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	latestVersion    = "22.6.5.1"
-	appSalt          = "tiebaclient!!!"
-	defaultLoginURL  = "https://tiebac.baidu.com/c/s/login"
-	defaultFollowURL = "https://tieba.baidu.com/c/f/forum/forumGuide"
+	latestVersion        = "22.6.5.1"
+	appSalt              = "tiebaclient!!!"
+	defaultLoginURL      = "https://tiebac.baidu.com/c/s/login"
+	defaultFollowURL     = "https://tieba.baidu.com/c/f/forum/forumGuide"
+	defaultFollowListURL = "https://tiebac.baidu.com/c/u/follow/followList"
 )
 
 type sessionData struct {
