@@ -87,6 +87,9 @@ class XhsWebSource
   bool get _importing => _accountChange != null;
   bool _manualLogin = false;
   String? _activeListKey;
+  int _listGeneration = -1;
+  final _emittedNotes = <String>{};
+  bool _listPageEmitted = false;
   final _appliedFilters = <String>{};
   Future<void>? _listSettling;
   String? _activeDetailId;
@@ -414,7 +417,11 @@ class XhsWebSource
         await _waitForList();
         final script = xhsFeedScript.replaceAll('state.feed', 'state.search');
         return cursor.isNotEmpty
-            ? _loadMoreFeed(script, cursor: cursor)
+            ? _loadMoreFeed(
+                script,
+                cursor: cursor,
+                allowGenerationFastReturn: false,
+              )
             : _scrollablePage(
                 FeedPage.decode(await _listSession.waitForJson(script)),
               );
@@ -442,14 +449,24 @@ class XhsWebSource
       await _loadMoreComments();
     }
     final script = xhsDetailScript(ref.id, ref.token);
-    Future<FeedDetail> read(int attempts) async => FeedDetail.decode(
-      await _detailSession.waitForJson(script, attempts: attempts),
-    );
+    Future<({FeedDetail detail, bool commentsSettled})> read(
+      int attempts,
+    ) async {
+      final raw = await _detailSession.waitForJson(script, attempts: attempts);
+      final json = mapOf(jsonDecode(raw));
+      return (
+        detail: FeedDetail.fromJson(json),
+        commentsSettled:
+            json['reachedEnd'] == true || json['commentsSettled'] == true,
+      );
+    }
 
-    var detail = await read(40);
+    var snapshot = await read(40);
+    var detail = snapshot.detail;
     if (cursor.isEmpty &&
         detail.comments.isEmpty &&
-        detail.item.stats.comments > 0) {
+        detail.item.stats.comments > 0 &&
+        !snapshot.commentsSettled) {
       return FeedDetail(
         item: detail.item,
         body: detail.body,
@@ -462,16 +479,20 @@ class XhsWebSource
     // Initial snapshots can report hasMore=false before the first comments
     // arrive. Subsequent pages must grow the cumulative list or reach its end.
     bool waiting() => initialComments
-        ? detail.comments.isEmpty && detail.item.stats.comments > 0
+        ? detail.comments.isEmpty &&
+              detail.item.stats.comments > 0 &&
+              !snapshot.commentsSettled
         : cursor.isNotEmpty &&
               detail.hasMore &&
+              !snapshot.commentsSettled &&
               detail.comments.length <= _detailCommentCount;
     if (waiting()) {
       if (initialComments) await _loadMoreComments();
       var elapsed = 0;
       for (final delay in XhsWebSession.pollDelays(4900)) {
         await _delay(delay);
-        detail = await read(4);
+        snapshot = await read(4);
+        detail = snapshot.detail;
         if (!waiting()) break;
         if (elapsed < 2000 && elapsed + delay.inMilliseconds >= 2000) {
           await _loadMoreComments();
@@ -479,6 +500,23 @@ class XhsWebSource
         elapsed += delay.inMilliseconds;
       }
       if (waiting()) throw StateError('小红书评论暂未加载，请重试');
+    }
+    if (snapshot.commentsSettled && detail.comments.isEmpty) {
+      detail = FeedDetail(
+        item: detail.item,
+        body: detail.body,
+        comments: const <FeedComment>[],
+        nextCursor: '',
+        hasMore: false,
+        currentPage: detail.currentPage,
+        totalPages: detail.totalPages,
+        contentHtml: detail.contentHtml,
+        answers: detail.answers,
+        answersNextCursor: detail.answersNextCursor,
+        answersHasMore: detail.answersHasMore,
+        commentsPending: false,
+        commentsError: detail.commentsError,
+      );
     }
     _detailCommentCount = detail.comments.length;
     return detail;
@@ -873,21 +911,36 @@ class XhsWebSource
     }
   }
 
-  Future<FeedPage> _loadMoreFeed(String script, {String cursor = ''}) async {
+  Future<FeedPage> _loadMoreFeed(
+    String script, {
+    required String cursor,
+    bool allowGenerationFastReturn = true,
+  }) async {
     final before = FeedPage.decode(await _listSession.waitForJson(script));
-    final previousCount = int.tryParse(cursor) ?? 0;
+    final generation = _listGeneration;
+    final parsedCursor = int.tryParse(cursor);
+    final cursorGeneration = parsedCursor == null ? null : parsedCursor >>> 32;
     if (!before.hasMore ||
-        (previousCount > 0 && before.items.length > previousCount)) {
+        (allowGenerationFastReturn &&
+            cursorGeneration != null &&
+            cursorGeneration != generation) ||
+        (_listPageEmitted && _hasNewNotes(before))) {
       return _scrollablePage(before);
     }
-    final known = before.items.map((item) => item.key).toSet();
+    // A restored cursor may be the first request for this document.
+    final baseline = before.items.map((item) => item.ref.id).toSet();
     await _listSession.scrollBy(0, 1800);
     await _listSession.runJavaScript(xhsLoadMoreFeedScript);
     for (var attempt = 0; attempt < 20; attempt++) {
       await _delay(const Duration(milliseconds: 250));
       final page = FeedPage.decode(await _listSession.waitForJson(script));
+      if (generation != _listGeneration) throw StateError('小红书列表已切换');
       if (!page.hasMore ||
-          page.items.any((item) => !known.contains(item.key))) {
+          page.items.any(
+            (item) =>
+                !baseline.contains(item.ref.id) &&
+                !_emittedNotes.contains(item.ref.id),
+          )) {
         return _scrollablePage(page);
       }
       if (attempt > 0 && attempt % 4 == 0) {
@@ -899,6 +952,9 @@ class XhsWebSource
   }
 
   void _resetList() {
+    _listGeneration++;
+    _emittedNotes.clear();
+    _listPageEmitted = false;
     _activeListKey = null;
     _appliedFilters.clear();
     _listSettling = null;
@@ -1020,10 +1076,22 @@ class XhsWebSource
       item.stats.comments * 3 +
       item.stats.shares * 2;
 
-  FeedPage _scrollablePage(FeedPage page) => FeedPage(
-    items: page.items,
-    nextCursor: page.hasMore ? '${page.items.length}' : '',
-    hasMore: page.hasMore,
-    notices: page.notices,
-  );
+  bool _hasNewNotes(FeedPage page) =>
+      page.items.any((item) => !_emittedNotes.contains(item.ref.id));
+
+  FeedPage _scrollablePage(FeedPage page) {
+    final items = page.items
+        .where((item) => _emittedNotes.add(item.ref.id))
+        .toList();
+    _listPageEmitted = true;
+    // The high word identifies a navigation. The low word only advances
+    // for unique notes, even if the website recycles its visible array.
+    final cursor = (_listGeneration << 32) | _emittedNotes.length;
+    return FeedPage(
+      items: items,
+      nextCursor: page.hasMore ? '$cursor' : '',
+      hasMore: page.hasMore,
+      notices: page.notices,
+    );
+  }
 }

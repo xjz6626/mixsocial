@@ -2,14 +2,18 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:mixsocial_core/mixsocial_core.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'design_system.dart';
 import 'detail_mutations.dart';
+import 'feed_admission.dart';
 import 'feed_session_cache.dart';
 import 'filter_preferences.dart';
 import 'local_settings.dart';
 import 'models.dart';
+import 'reading_state_store.dart';
 import 'relationship_store.dart';
+import 'seen_store.dart';
 import 'source.dart';
 import 'tieba_source.dart';
 import 'xhs_web_source.dart';
@@ -34,11 +38,14 @@ class MixsocialController extends ChangeNotifier {
     required this.tieba,
     ZhihuSource? zhihu,
     required this.settings,
+    SeenStore? seenStore,
     Duration? refreshWaitLimit,
     Duration? xhsRefreshWaitLimit,
     Duration? initialWaitLimit,
     this.readWaitLimit = const Duration(seconds: 45),
-  }) : zhihu = zhihu ?? ZhihuSource.unavailable(),
+    this.ownsSettings = false,
+  }) : seenStore = seenStore ?? SeenStore.memory(),
+       zhihu = zhihu ?? ZhihuSource.unavailable(),
        refreshWaitLimit = refreshWaitLimit ?? const Duration(seconds: 2),
        xhsRefreshWaitLimit =
            xhsRefreshWaitLimit ??
@@ -51,17 +58,19 @@ class MixsocialController extends ChangeNotifier {
   final TiebaSource tieba;
   final ZhihuSource zhihu;
   final LocalSettings settings;
+  final SeenStore seenStore;
   final Duration refreshWaitLimit;
   final Duration xhsRefreshWaitLimit;
   final Duration initialWaitLimit;
   final Duration readWaitLimit;
+  final bool ownsSettings;
 
   late final _preferences = FilterPreferences(settings);
-  late final _relationships = RelationshipStore(settings)
-    ..addListener(_notify);
+  late final _relationships = RelationshipStore(settings)..addListener(_notify);
   late final _feed = FeedSession(
     settings: settings,
     preferences: _preferences,
+    seenStore: seenStore,
     xhs: xhs,
     onCacheMiss: () => refresh(clearItems: true),
     selectedSources: _selectedSources,
@@ -94,6 +103,48 @@ class MixsocialController extends ChangeNotifier {
   Set<SourceId> get sourceLoading => _feed.sourceLoading;
   Map<SourceId, String> get sourceErrors => _feed.sourceErrors;
   bool get hasMore => _feed.hasMore;
+  int get feedGeneration => _feed.generation;
+  bool get supportsSeen => _feed.supportsSeen;
+  bool get hideSeen => _feed.admission.mode == SeenFeedMode.hideSeen;
+  bool get showingSeenTemporarily => _feed.admission.temporary;
+  List<FeedItem> get hiddenSeenItems => _feed.hiddenSeenItems;
+
+  Future<void> setHideSeen(bool value) {
+    final write = _feed.admission.setMode(
+      value ? SeenFeedMode.hideSeen : SeenFeedMode.off,
+    );
+    _feed.updateVisibility();
+    return write;
+  }
+
+  void showSeenTemporarily() => _feed.updateVisibility(temporary: true);
+  void recordExposure(FeedItem item) => seenStore.recordExposure(item);
+
+  Future<void> setCompleted(FeedItem item, bool value) async {
+    final scope = seenStore.scopeFor(item.ref.source);
+    await ReadingStateStore().setCompleted(item.key, value);
+    if (_disposed || scope != seenStore.scopeFor(item.ref.source)) return;
+    if (value) {
+      markCompleted(item);
+    } else {
+      markUnread(item);
+    }
+  }
+
+  void markCompleted(FeedItem item) {
+    _completion[item.key] = true;
+    seenStore.markCompleted(item);
+    _notify();
+  }
+
+  void markUnread(FeedItem item) {
+    _completion[item.key] = false;
+    seenStore.markUnread(item);
+    _feed.revealUnread(item);
+    _notify();
+  }
+
+  Future<void> flushImpressions() => seenStore.flush();
   Map<SourceId, int> get sourceWeights => _preferences.sourceWeights;
   set sourceWeights(Map<SourceId, int> value) =>
       _preferences.sourceWeights = value;
@@ -121,6 +172,8 @@ class MixsocialController extends ChangeNotifier {
     _relationships.removeListener(_notify);
     _relationships.dispose();
     _feed.cancel();
+    unawaited(seenStore.close());
+    if (ownsSettings) unawaited(settings.close());
     for (final read in _reads.values.toList()) {
       read.request.cancel();
     }
@@ -152,17 +205,20 @@ class MixsocialController extends ChangeNotifier {
       id == SourceId.xhs ? xhsRefreshWaitLimit : refreshWaitLimit;
 
   Future<void> retrySource(SourceId id) => _feed.retrySource(id);
-  Future<void> loadMore() => _feed.loadMore();
+  Future<void> loadMore({bool automatic = false}) =>
+      _feed.loadMore(automatic: automatic);
 
   Future<void> accountChanged(SourceId id) async {
+    final scope = seenStore.invalidateScope(id);
     final writes = _feed.removeBySource(id);
+    _completion.removeWhere((key, _) => key.startsWith('${id.id}:'));
     for (final read in _reads.values.toList()) {
       if (read.source == id) {
         read.request.cancel(StateError('账号已切换，请重新读取'));
       }
     }
     if (!_disposed) _relationships.invalidateSource(id);
-    await writes;
+    await Future.wait([writes, scope]);
     await settings.clearAccountState(id);
   }
 
@@ -175,24 +231,27 @@ class MixsocialController extends ChangeNotifier {
   XhsSearchFilters get xhsSearchFilters => xhs.searchFilters;
 
   static Future<MixsocialController> create() async {
-    final (xhs, tieba, zhihu, settings) = await (
+    final (xhs, tieba, zhihu, settings, seenStore) = await (
       XhsWebSource.create(),
       TiebaSource.create(),
       ZhihuSource.create(),
       LocalSettings.create(),
+      SeenStore.open(preferences: SharedPreferencesAsync()),
     ).wait;
     final controller = MixsocialController(
       xhs: xhs,
       tieba: tieba,
       zhihu: zhihu,
+      seenStore: seenStore,
       settings: settings,
+      ownsSettings: true,
     );
     final (cached, _, _) = await (
       settings.feedCache(SourceId.all, FeedChannel.recommend),
       controller._loadPreferences(),
       controller._relationships.reload(),
     ).wait;
-    controller.items = controller.prepareItems(cached);
+    controller._feed.readmit(cached);
     if (controller.items.isNotEmpty) {
       controller.notices = const <String>['已恢复上次内容，正在后台更新'];
     }
@@ -200,11 +259,12 @@ class MixsocialController extends ChangeNotifier {
   }
 
   Future<void> _loadPreferences() async {
-    final (savedLayout, savedDensity, theme, _) = await (
+    final (savedLayout, savedDensity, theme, _, _) = await (
       settings.layoutFor(source),
       settings.feedDensity(),
       settings.themePreference(),
       _preferences.reload(),
+      _feed.admission.reload(),
     ).wait;
     if (_disposed) return;
     layout = savedLayout;
@@ -424,7 +484,10 @@ class MixsocialController extends ChangeNotifier {
 
   Future<void> _filtersChanged(bool enabled, {bool media = false}) async {
     if (_disposed) return;
-    if (enabled || !media) items = prepareItems(items);
+    if (enabled || !media) {
+      items = prepareItems(items);
+      _feed.admission.filterHidden();
+    }
     _notify();
     if (!enabled && !_disposed) await refresh(clearItems: true);
   }
@@ -474,7 +537,7 @@ class MixsocialController extends ChangeNotifier {
   Future<void> reloadLocalPreferences() async {
     await _loadPreferences();
     if (_disposed) return;
-    items = prepareItems(items);
+    _feed.updateVisibility();
     await _relationships.reload();
   }
 
@@ -551,16 +614,43 @@ class MixsocialController extends ChangeNotifier {
 
   bool isSaved(FeedItem item) => _preferences.isSaved(item);
 
-  Future<void> recordHistory(FeedItem item) => _preferences.recordHistory(item);
+  Future<void> recordHistory(FeedItem item) {
+    seenStore.recordOpen(item);
+    return _preferences.recordHistory(item);
+  }
 
-  Future<List<FeedItem>> historyItems() async =>
-      prepareItems(await _preferences.historyItems());
+  // Library screens reload their lists after a completion toggle. Observe
+  // transitions only: a pre-existing reading position is shared across logins.
+  final _completion = <String, bool>{};
+  Future<List<FeedItem>> _libraryItems(Future<List<FeedItem>> read) async {
+    final scopes = {
+      for (final id in SourceId.values) id: seenStore.scopeFor(id),
+    };
+    final values = prepareItems(await read);
+    if (_disposed || values.isEmpty) return values;
+    final states = await ReadingStateStore().all();
+    if (_disposed) return values;
+    for (final item in values) {
+      if (scopes[item.ref.source] != seenStore.scopeFor(item.ref.source)) {
+        continue;
+      }
+      final completed = states[item.key]?.completed ?? false;
+      final previous = _completion.putIfAbsent(item.key, () => completed);
+      if (previous == completed) continue;
+      if (completed) {
+        markCompleted(item);
+      } else {
+        markUnread(item);
+      }
+    }
+    return values;
+  }
 
-  Future<List<FeedItem>> savedItems() async =>
-      prepareItems(await settings.savedItems());
-
-  Future<List<FeedItem>> readLaterItems() async =>
-      prepareItems(await settings.readLaterItems());
+  Future<List<FeedItem>> historyItems() =>
+      _libraryItems(_preferences.historyItems());
+  Future<List<FeedItem>> savedItems() => _libraryItems(settings.savedItems());
+  Future<List<FeedItem>> readLaterItems() =>
+      _libraryItems(settings.readLaterItems());
 
   Future<bool> isReadLater(FeedItem item) => settings.isReadLater(item.key);
 

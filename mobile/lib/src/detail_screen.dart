@@ -60,6 +60,7 @@ class _DetailScreenState extends State<DetailScreen> {
   DateTime? _lastReadingSave;
   bool _restoringPosition = true;
   bool _completed = false;
+  bool _adDismissed = false;
   String _pageCursor = '';
   int _currentPage = 1;
   int _totalPages = 0;
@@ -344,10 +345,11 @@ class _DetailScreenState extends State<DetailScreen> {
   }
 
   Future<void> _toggleCompleted() async {
+    final next = !_completed;
     try {
-      await _readingStore.setCompleted(_item.key, !_completed);
+      await widget.controller.setCompleted(_item, next);
       if (!mounted) return;
-      setState(() => _completed = !_completed);
+      setState(() => _completed = next);
       showDetailMessage(context, _completed ? '已标记已读，稍后阅读列表保留记录' : '已标记未读');
     } catch (error) {
       if (mounted) {
@@ -472,7 +474,10 @@ class _DetailScreenState extends State<DetailScreen> {
         if (_error != null) {
           _cancelRequests();
         } else if (parallel || _detail!.commentsPending) {
-          _initialComments = _loadMore(initialComments: initialComments);
+          _initialComments = _loadMore(
+            initialComments: initialComments,
+            likeSnapshot: likeSnapshot,
+          );
         }
       }
     }
@@ -495,6 +500,7 @@ class _DetailScreenState extends State<DetailScreen> {
 
   Future<void> _loadMore({
     Future<AsyncSnapshot<FeedDetail>>? initialComments,
+    Map<String, FeedComment>? likeSnapshot,
   }) async {
     if (!mounted ||
         _loading ||
@@ -544,6 +550,9 @@ class _DetailScreenState extends State<DetailScreen> {
                     item.ref.id.isEmpty || seen.add(item.ref.id),
               ),
         ];
+        if (likeSnapshot != null) {
+          _likes.reconcile(_comments, likeSnapshot);
+        }
         _hasMore = page.hasMore;
         if (page.hasMore &&
             (page.nextCursor.isEmpty || page.nextCursor == cursor)) {
@@ -781,6 +790,67 @@ class _DetailScreenState extends State<DetailScreen> {
     }
   }
 
+  Future<void> _allowAd() async {
+    try {
+      await widget.controller.settings.adFeedback.allow(widget.initialItem);
+    } catch (error) {
+      sourceDiagnostics.record(widget.initialItem.ref.source, '更新软广状态', error);
+      if (mounted) {
+        showDetailMessage(
+          context,
+          '更新软广状态失败：${safeLocalMessage(error)}',
+          error: true,
+        );
+      }
+    }
+  }
+
+  Widget _adBanner(FeedDetail detail) {
+    final settings = widget.controller.settings;
+    return ValueListenableBuilder<int>(
+      valueListenable: settings.adFilterVersion,
+      builder: (context, _, _) {
+        final verdict = settings.classifyAd(
+          widget.initialItem,
+          detail: detail,
+          comments: _comments,
+        );
+        if (!verdict.collapsed) return const SizedBox.shrink();
+        return Card(
+          color: Theme.of(context).colorScheme.surfaceContainerLow,
+          margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '疑似软广（命中：${verdict.reasons.join('、')}）',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                Wrap(
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 4,
+                  children: [
+                    TextButton(
+                      onPressed: () => unawaited(_allowAd()),
+                      child: const Text('不是广告'),
+                    ),
+                    IconButton(
+                      tooltip: '关闭提示',
+                      icon: const Icon(Icons.close, size: 18),
+                      onPressed: () => setState(() => _adDismissed = true),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final detail = _detail;
@@ -793,6 +863,11 @@ class _DetailScreenState extends State<DetailScreen> {
             controller: widget.controller,
             item: _item,
             detail: detail,
+            initialItem: widget.initialItem,
+            comments: _comments,
+            onAdMarked: () {
+              if (mounted && _adDismissed) setState(() => _adDismissed = false);
+            },
             working: _working,
             completed: _completed,
             continueFloor: tiebaThread && !_reverse && !_onlyOriginalPoster
@@ -866,6 +941,8 @@ class _DetailScreenState extends State<DetailScreen> {
                     ),
                   ),
                 ),
+              if (detail != null && !_adDismissed)
+                SliverToBoxAdapter(child: _adBanner(detail)),
               SliverToBoxAdapter(
                 child: DetailHeader(
                   item: _item,

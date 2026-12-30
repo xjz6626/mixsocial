@@ -4,11 +4,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mixsocial_mobile/src/app_controller.dart';
 import 'package:mixsocial_mobile/src/design_system.dart';
+import 'package:mixsocial_mobile/src/detail_screen.dart';
 import 'package:mixsocial_mobile/src/home_feed_cards.dart' show HomeFeedCards;
 import 'package:mixsocial_mobile/src/home_screen.dart';
 import 'package:mixsocial_mobile/src/local_settings.dart';
 import 'package:mixsocial_mobile/src/login_screen.dart';
 import 'package:mixsocial_mobile/src/models.dart';
+import 'package:mixsocial_mobile/src/reader_tools_screen.dart';
 import 'package:mixsocial_mobile/src/settings_preferences_section.dart';
 import 'package:mixsocial_mobile/src/source_diagnostics.dart';
 import 'package:mixsocial_mobile/src/tieba_source.dart';
@@ -54,6 +56,14 @@ class _Tieba implements TiebaSource {
       page.future;
 
   @override
+  Future<FeedDetail> detailPage(
+    ContentRef ref, {
+    String cursor = '',
+    bool reverse = false,
+    bool onlyOriginalPoster = false,
+  }) async => const FeedDetail(item: _post, body: '立即购买');
+
+  @override
   Future<bool> hasCredential() async => credential;
 
   @override
@@ -89,6 +99,14 @@ class _Tieba implements TiebaSource {
 class _Xhs implements XhsWebSource {
   late final opening = Completer<void>();
   Future<bool> Function()? loginCheck;
+  Future<FeedDetail> Function(String cursor)? onDetailPage;
+  Future<void> Function(ContentRef ref, ContentRef comment, bool value)?
+  onCommentLike;
+
+  @override
+  Set<SourceCapability> get capabilities => onCommentLike != null
+      ? const {SourceCapability.commentLike}
+      : const <SourceCapability>{};
 
   @override
   XhsSearchFilters searchFilters = const XhsSearchFilters();
@@ -108,6 +126,18 @@ class _Xhs implements XhsWebSource {
   @override
   Future<FeedPage> browse(FeedChannel channel, {String cursor = ''}) async =>
       const FeedPage(items: <FeedItem>[]);
+
+  @override
+  Future<FeedDetail> detailPage(
+    ContentRef ref, {
+    String cursor = '',
+    bool reverse = false,
+    bool onlyOriginalPoster = false,
+  }) => onDetailPage!(cursor);
+
+  @override
+  Future<void> commentLike(ContentRef ref, ContentRef comment, bool value) =>
+      onCommentLike!(ref, comment, value);
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
@@ -159,6 +189,16 @@ class _FlakyWebViewController extends FakeWebViewController {
   }
 }
 
+class _FailingWritePreferences extends SharedPreferencesAsync {
+  @override
+  Future<void> setBool(String key, bool value) =>
+      Future<void>.error(StateError('prefs write failed'));
+
+  @override
+  Future<void> setString(String key, String value) =>
+      Future<void>.error(StateError('prefs write failed'));
+}
+
 void main() {
   MixsocialController createController() {
     SharedPreferencesAsyncPlatform.instance =
@@ -173,7 +213,92 @@ void main() {
     return controller;
   }
 
+  testWidgets('detail combines original evidence, marks and allows the post', (
+    tester,
+  ) async {
+    final controller = createController();
+    final card = _post.copyWith(
+      commercialSignals: const CommercialSignals(productCard: true),
+    );
+    expect(controller.settings.classifyAd(card).collapsed, isFalse);
+    Future<void> showDetail() async {
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DetailScreen(
+            key: UniqueKey(),
+            controller: controller,
+            initialItem: card,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await showDetail();
+    expect(find.textContaining('商品卡或购物标签、引导购买'), findsOneWidget);
+    await tester.tap(find.byTooltip('关闭提示'));
+    await tester.pumpAndSettle();
+    expect(find.text('不是广告'), findsNothing);
+    expect(find.text('立即购买'), findsOneWidget);
+    await showDetail();
+    await tester.tap(find.byTooltip('更多操作'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('标记为软广'));
+    await tester.pumpAndSettle();
+    expect(controller.settings.adFeedback.isConfirmed(card.key), isTrue);
+    await tester.tap(find.text('不是广告'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('疑似软广'), findsNothing);
+    expect(controller.settings.adFeedback.isConfirmed(card.key), isFalse);
+  });
+
   for (final layout in FeedLayout.values) {
+    testWidgets('${layout.name} soft ads can be revealed, marked and allowed', (
+      tester,
+    ) async {
+      final item = _post.copyWith(
+        commercialSignals: const CommercialSignals(sponsored: true),
+      );
+      final controller = createController()
+        ..layout = layout
+        ..items = [item];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: CustomScrollView(
+              slivers: [
+                HomeFeedCards(
+                  controller: controller,
+                  onOpen: (_) {},
+                  onAuthorTap: (_) {},
+                  onForumTap: (_) {},
+                  onAuthorActions: (_) {},
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      expect(find.textContaining('疑似软广（命中：'), findsOneWidget);
+      expect(find.text(_post.title), findsNothing);
+      await tester.tap(find.text('查看一次'));
+      await tester.pumpAndSettle();
+      expect(find.text(_post.title), findsOneWidget);
+      expect(controller.settings.classifyAd(item).collapsed, isTrue);
+      await tester.tap(find.byTooltip('收藏与稍后阅读'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('标记为软广'));
+      await tester.pumpAndSettle();
+      expect(controller.settings.adFeedback.isConfirmed(item.key), isTrue);
+      expect(find.text('不是广告'), findsOneWidget);
+      await tester.tap(find.text('不是广告'));
+      await tester.pumpAndSettle();
+      expect(find.text(_post.title), findsOneWidget);
+      expect(controller.settings.classifyAd(item).collapsed, isFalse);
+      expect(controller.settings.adFeedback.isConfirmed(item.key), isFalse);
+      expect(controller.items.single, item);
+    });
+
     testWidgets(
       '${layout.name} keeps post, author, forum and library actions separate',
       (tester) async {
@@ -656,6 +781,227 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       await section.onTransferComplete();
       expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'detail banner stays readable on narrow screens and menu mark/undo shows SnackBar and resets dismiss',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(320, 640));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final controller = createController();
+      final card = _post.copyWith(
+        commercialSignals: const CommercialSignals(productCard: true),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DetailScreen(controller: controller, initialItem: card),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.textContaining('疑似软广'), findsOneWidget);
+
+      // Dismiss banner, then explicitly mark as soft-ad -> banner reappears + SnackBar Undo.
+      await tester.tap(find.byTooltip('关闭提示'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('疑似软广'), findsNothing);
+
+      await tester.tap(find.byTooltip('更多操作'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('标记为软广'));
+      await tester.pumpAndSettle();
+      expect(controller.settings.adFeedback.isConfirmed(card.key), isTrue);
+      expect(find.textContaining('疑似软广'), findsOneWidget);
+      expect(find.text('已标记为软广'), findsOneWidget);
+      await tester.tap(find.text('撤销'));
+      await tester.pumpAndSettle();
+      expect(controller.settings.adFeedback.isConfirmed(card.key), isFalse);
+
+      // Mark again, then undo via menu -> SnackBar with Undo re-marks.
+      await tester.tap(find.byTooltip('更多操作'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('标记为软广'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('更多操作'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('撤销软广标记'));
+      await tester.pumpAndSettle();
+      expect(controller.settings.adFeedback.isConfirmed(card.key), isFalse);
+      expect(find.text('已撤销软广标记'), findsOneWidget);
+      await tester.tap(find.text('撤销'));
+      await tester.pumpAndSettle();
+      expect(controller.settings.adFeedback.isConfirmed(card.key), isTrue);
+    },
+  );
+
+  testWidgets(
+    'detail deferred initial comments reconcile CommentLikes snapshot on refresh',
+    (tester) async {
+      final controller = createController();
+      final xhs = controller.xhs as _Xhs;
+      const note = FeedItem(
+        ref: ContentRef(source: SourceId.xhs, id: 'n1'),
+        title: '笔记标题',
+        author: Author(
+          ref: ProfileRef(source: SourceId.xhs, id: 'u1'),
+          id: 'u1',
+          name: '作者',
+        ),
+        stats: ItemStats(likes: 10, comments: 1),
+      );
+      var serverLiked = false;
+      var serverLikes = 1;
+      xhs.onCommentLike = (_, _, value) async {
+        serverLiked = value;
+        serverLikes = value ? 2 : 1;
+      };
+      xhs.onDetailPage = (cursor) async {
+        if (cursor == 'initial-comments') {
+          return FeedDetail(
+            item: note,
+            body: '正文',
+            comments: [
+              FeedComment(
+                ref: const ContentRef(source: SourceId.xhs, id: 'c1'),
+                body: '第一条评论',
+                author: note.author,
+                likes: serverLikes,
+                liked: serverLiked,
+              ),
+            ],
+          );
+        }
+        return const FeedDetail(
+          item: note,
+          body: '正文',
+          commentsPending: true,
+          hasMore: true,
+          nextCursor: 'initial-comments',
+        );
+      };
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: DetailScreen(controller: controller, initialItem: note),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('第一条评论'), findsOneWidget);
+      final likeButton = find.byKey(const ValueKey<String>('comment-like-c1'));
+      expect(
+        find.descendant(of: likeButton, matching: find.text('1')),
+        findsOneWidget,
+      );
+
+      await tester.tap(likeButton);
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(of: likeButton, matching: find.text('2')),
+        findsOneWidget,
+      );
+
+      // Server state changes externally before refresh; deferred initial comments must reconcile.
+      serverLiked = false;
+      serverLikes = 5;
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, 300));
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(of: likeButton, matching: find.text('5')),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'HomeFeedCards keeps viewed-once card expanded across offscreen scroll and unrelated ad feedback',
+    (tester) async {
+      final adItem = _post.copyWith(
+        commercialSignals: const CommercialSignals(sponsored: true),
+      );
+      final otherAd = FeedItem(
+        ref: const ContentRef(source: SourceId.tieba, id: '999'),
+        title: '另一条广告',
+        tags: _post.tags,
+        author: _post.author,
+        stats: _post.stats,
+        commercialSignals: const CommercialSignals(sponsored: true),
+      );
+      final fillers = [
+        for (var i = 0; i < 20; i++)
+          FeedItem(
+            ref: ContentRef(source: SourceId.tieba, id: 'filler-$i'),
+            title: '普通内容 $i',
+            tags: _post.tags,
+            author: _post.author,
+            stats: _post.stats,
+          ),
+      ];
+      final controller = createController()
+        ..layout = FeedLayout.list
+        ..items = [adItem, ...fillers, otherAd];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: CustomScrollView(
+              slivers: [
+                HomeFeedCards(
+                  controller: controller,
+                  onOpen: (_) {},
+                  onAuthorTap: (_) {},
+                  onForumTap: (_) {},
+                  onAuthorActions: (_) {},
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('周末骑行'), findsNothing);
+      await tester.tap(find.text('查看一次').first);
+      await tester.pumpAndSettle();
+      expect(find.text('周末骑行'), findsOneWidget);
+
+      // Unrelated ad feedback update for another card must not re-collapse adItem.
+      await controller.settings.adFeedback.allow(otherAd);
+      await tester.pumpAndSettle();
+      expect(find.text('周末骑行'), findsOneWidget);
+
+      // Scroll far away so adItem leaves viewport, then scroll back.
+      final scroll = tester.state<ScrollableState>(find.byType(Scrollable));
+      scroll.position.jumpTo(scroll.position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      expect(find.text('周末骑行'), findsNothing);
+      scroll.position.jumpTo(0);
+      await tester.pumpAndSettle();
+      expect(find.text('周末骑行'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'ContentSettingsScreen catches async errors on preference callbacks cleanly',
+    (tester) async {
+      SharedPreferencesAsyncPlatform.instance =
+          InMemorySharedPreferencesAsync.empty();
+      final controller = MixsocialController(
+        tieba: _Tieba(),
+        xhs: _Xhs(),
+        zhihu: _Zhihu(),
+        settings: LocalSettings(_FailingWritePreferences()),
+      );
+      addTearDown(controller.dispose);
+      await tester.binding.setSurfaceSize(const Size(800, 1200));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(home: ContentSettingsScreen(controller: controller)),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('屏蔽盐选/付费内容'));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.textContaining('保存设置失败'), findsOneWidget);
     },
   );
 }

@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/rendering.dart';
 
 import 'app_controller.dart';
 import 'content_link_dialog.dart';
@@ -17,6 +19,7 @@ import 'models.dart';
 import 'profile_screen.dart';
 import 'relationship_actions.dart';
 import 'search_history.dart';
+import 'seen_store.dart';
 import 'source_diagnostics.dart';
 
 export 'home_chrome.dart' show FeedSourceStatusBar;
@@ -37,7 +40,126 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
+class _HomeScreenState extends State<HomeScreen>
+    with RestorationMixin, WidgetsBindingObserver {
+  final _homeCards = GlobalKey();
+  final _exposureDeadlines = <String, Duration>{};
+  Timer? _exposureTimer;
+  Timer? _scrollExposureTimer;
+  final _reported = <String>{};
+  int _generation = -1;
+  bool _framePending = false;
+  bool _current = false;
+  bool _resumed =
+      WidgetsBinding.instance.lifecycleState == null ||
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _resumed = state == AppLifecycleState.resumed;
+    if (!_resumed) {
+      _cancelExposures();
+      unawaited(widget.controller.flushImpressions());
+    } else {
+      _scheduleExposures();
+    }
+  }
+
+  void _cancelExposures() {
+    _scrollExposureTimer?.cancel();
+    _exposureTimer?.cancel();
+    _exposureDeadlines.clear();
+  }
+
+  void _scheduleExposures() {
+    if (_framePending) return;
+    _framePending = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _framePending = false;
+      if (mounted) {
+        _checkExposures(WidgetsBinding.instance.currentSystemFrameTimeStamp);
+      }
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  void _scheduleScrollExposures() {
+    if (_scrollExposureTimer?.isActive ?? false) return;
+    _scrollExposureTimer = Timer(
+      const Duration(milliseconds: 120),
+      _scheduleExposures,
+    );
+  }
+
+  Map<String, FeedItem> _visibleCards() {
+    final visible = <String, FeedItem>{};
+    if (!_current ||
+        !_resumed ||
+        _destination != 0 ||
+        widget.controller.searchQuery.isNotEmpty) {
+      return visible;
+    }
+    // Sliver builders also mount cards in the cache extent, outside the viewport.
+    void visit(Element element) {
+      final item = switch (element.widget) {
+        ListFeedCard(:final item) => item,
+        MasonryFeedCard(:final item) => item,
+        _ => null,
+      };
+      if (item == null) {
+        element.visitChildren(visit);
+        return;
+      }
+      final box = element.findRenderObject();
+      if (box is! RenderBox || !box.attached || !box.hasSize) return;
+      final viewport = RenderAbstractViewport.maybeOf(box);
+      if (viewport == null) return;
+      final bounds = MatrixUtils.transformRect(
+        box.getTransformTo(viewport),
+        Offset.zero & box.size,
+      );
+      final hit = viewport.paintBounds.intersect(bounds);
+      if (!hit.isEmpty && hit.height >= math.min(bounds.height * 0.5, 48.0)) {
+        visible[ContentIdentity.canonicalKey(item)] = item;
+      }
+    }
+
+    _homeCards.currentContext?.visitChildElements(visit);
+    return visible;
+  }
+
+  void _checkExposures(Duration now) {
+    final generation = widget.controller.feedGeneration;
+    if (generation != _generation) {
+      _cancelExposures();
+      _reported.clear();
+      _generation = generation;
+    }
+    final visible = _visibleCards();
+    _exposureDeadlines.removeWhere((key, _) => !visible.containsKey(key));
+    for (final entry in visible.entries) {
+      final key = entry.key;
+      if (_reported.contains(key)) continue;
+      final deadline = _exposureDeadlines.putIfAbsent(
+        key,
+        () => now + const Duration(milliseconds: 800),
+      );
+      if (now >= deadline) {
+        _exposureDeadlines.remove(key);
+        _reported.add(key);
+        widget.controller.recordExposure(entry.value);
+      }
+    }
+    // Equal dwell times keep insertion order identical to deadline order.
+    _exposureTimer?.cancel();
+    if (_exposureDeadlines.isNotEmpty) {
+      _exposureTimer = Timer(
+        _exposureDeadlines.values.first - now,
+        _scheduleExposures,
+      );
+    }
+  }
+
   final Map<SourceId, ScrollController> _scrollControllers =
       <SourceId, ScrollController>{};
   final _pendingOffsets = <SourceId>{};
@@ -103,7 +225,9 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     widget.controller.addListener(_controllerChanged);
+    widget.controller.settings.adFilterVersion.addListener(_scheduleExposures);
     widget.controller.searchNavigationNotifier.addListener(
       _searchNavigationChanged,
     );
@@ -186,6 +310,7 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
     if (!mounted) return;
     final scroll = ScrollController(initialScrollOffset: offset);
     scroll.addListener(() {
+      _scheduleScrollExposures();
       _scheduleScrollSave(source, scroll);
       _loadMoreNearEnd(scroll);
     });
@@ -290,9 +415,9 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
 
   void _loadMoreNearEnd(ScrollController scrollController) {
     if (scrollController.hasClients &&
-        widget.controller.paginationError == null &&
+        widget.controller.items.isNotEmpty &&
         scrollController.position.extentAfter < 640) {
-      unawaited(widget.controller.loadMore());
+      unawaited(widget.controller.loadMore(automatic: true));
     }
   }
 
@@ -458,9 +583,15 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _cancelExposures();
+    unawaited(widget.controller.flushImpressions());
     unawaited(_linkSubscription?.cancel());
     _incomingLinks.dispose();
     widget.controller.removeListener(_controllerChanged);
+    widget.controller.settings.adFilterVersion.removeListener(
+      _scheduleExposures,
+    );
     widget.controller.searchNavigationNotifier.removeListener(
       _searchNavigationChanged,
     );
@@ -485,9 +616,12 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
   @override
   Widget build(BuildContext context) {
     final controller = widget.controller;
+    _current = ModalRoute.isCurrentOf(context) ?? true;
+    _scheduleExposures();
     final feedReady = _scrollControllers.containsKey(controller.source);
 
-    final cards = HomeFeedCards(
+    Widget cards({Key? key}) => HomeFeedCards(
+      key: key,
       controller: controller,
       onOpen: _openItem,
       onAuthorTap: _openProfile,
@@ -503,16 +637,21 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
           ),
           HomeChannelSelector(
             selected: controller.channel,
+            controller: controller,
             onSelected: _selectChannel,
           ),
           if (controller.loading) const LinearProgressIndicator(minHeight: 2),
           Expanded(
             child: !feedReady
                 ? const AppLoadingView(message: '正在恢复你的阅读位置')
-                : HomeFeedBody(
-                    controller: controller,
-                    scrollController: _scrollControllers[controller.source]!,
-                    cards: cards,
+                : Listener(
+                    // One-time ad reveals change only the card's local state.
+                    onPointerUp: (_) => _scheduleExposures(),
+                    child: HomeFeedBody(
+                      controller: controller,
+                      scrollController: _scrollControllers[controller.source]!,
+                      cards: cards(key: _homeCards),
+                    ),
                   ),
           ),
         ],
@@ -524,7 +663,7 @@ class _HomeScreenState extends State<HomeScreen> with RestorationMixin {
           controller: controller,
           scrollController: _searchScrollController,
           storageKey: 'search-results',
-          cards: cards,
+          cards: cards(),
         ),
         onSearch: _submitSearch,
         onSourceSelected: _selectSearchSource,

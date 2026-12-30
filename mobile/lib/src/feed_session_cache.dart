@@ -3,7 +3,9 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import 'feed_admission.dart';
 import 'feed_coordinator.dart';
+import 'seen_store.dart';
 import 'filter_preferences.dart';
 import 'local_settings.dart';
 import 'models.dart';
@@ -44,7 +46,7 @@ class FeedSessionCache {
   void markSearch(String key) => _searchSession = key;
 
   void remember(FeedSnapshot snapshot) {
-    if (snapshot.items.isEmpty) return;
+    if (snapshot.items.isEmpty && snapshot.hidden.isEmpty) return;
     final key = sessionKey(
       snapshot.source,
       snapshot.channel,
@@ -88,12 +90,17 @@ class FeedSnapshot {
     required this.query,
     required this.layout,
     required List<FeedItem> items,
+    List<FeedItem> hidden = const [],
+    Set<SourceId> stalled = const {},
+    this.temporary = false,
     required List<String> notices,
     required Map<SourceId, String> cursors,
     required Set<SourceId> more,
     required this.paginationError,
     required this.filters,
   }) : items = List.unmodifiable(items),
+       hidden = List.unmodifiable(hidden),
+       stalled = Set.unmodifiable(stalled),
        notices = List.unmodifiable(notices),
        cursors = Map.unmodifiable(cursors),
        more = Set.unmodifiable(more);
@@ -104,6 +111,9 @@ class FeedSnapshot {
   final String query;
   final FeedLayout layout;
   final List<FeedItem> items;
+  final List<FeedItem> hidden;
+  final Set<SourceId> stalled;
+  final bool temporary;
   final List<String> notices;
   final Map<SourceId, String> cursors;
   final Set<SourceId> more;
@@ -121,7 +131,41 @@ class FeedSession {
     required this.selectedSources,
     required this.refreshLimit,
     required this.onChanged,
-  });
+    SeenStore? seenStore,
+  }) : admission = FeedAdmission(preferences, seenStore ?? SeenStore.memory());
+
+  final FeedAdmission admission;
+  final _stalled = <SourceId>{};
+  int generation = 0;
+  bool get supportsSeen =>
+      searchQuery.isEmpty &&
+      (channel == FeedChannel.recommend || source == SourceId.all);
+  List<FeedItem> get hiddenSeenItems => admission.hiddenSeenItems;
+
+  void readmit(Iterable<FeedItem> candidates, {bool temporary = false}) {
+    admission.reset();
+    admission.temporary = temporary;
+    items = admission.apply(candidates, enabled: supportsSeen);
+  }
+
+  void updateVisibility({bool temporary = false}) {
+    readmit([...items, ...hiddenSeenItems], temporary: temporary);
+    onChanged();
+  }
+
+  void revealUnread(FeedItem item) {
+    final key = ContentIdentity.canonicalKey(item);
+    if (!hiddenSeenItems.any(
+      (candidate) => ContentIdentity.canonicalKey(candidate) == key,
+    )) {
+      return;
+    }
+    items = admission.apply(
+      [...items, ...hiddenSeenItems],
+      enabled: supportsSeen,
+      keep: items.map(ContentIdentity.canonicalKey).toSet(),
+    );
+  }
 
   final LocalSettings settings;
   final FilterPreferences preferences;
@@ -156,7 +200,7 @@ class FeedSession {
       FeedSessionCache.sessionKey(source, channel, searchQuery, _filters);
 
   void _remember() {
-    if (items.isEmpty || loading || loadingMore) return;
+    if (loading || loadingMore) return;
     _cache.remember(
       FeedSnapshot(
         source: source,
@@ -164,6 +208,9 @@ class FeedSession {
         query: searchQuery,
         layout: layout,
         items: items,
+        hidden: hiddenSeenItems,
+        temporary: admission.temporary,
+        stalled: _stalled,
         notices: notices,
         cursors: _nextCursors,
         more: _moreSources,
@@ -180,7 +227,8 @@ class FeedSession {
     source = saved.source;
     channel = saved.channel;
     searchQuery = saved.query;
-    items = preferences.prepareItems(saved.items);
+    readmit([...saved.items, ...saved.hidden], temporary: saved.temporary);
+    _stalled.addAll(saved.stalled);
     notices = List.of(saved.notices);
     _nextCursors = Map.of(saved.cursors);
     _moreSources = Set.of(saved.more);
@@ -313,15 +361,32 @@ class FeedSession {
 
   Future<void> removeBySource(SourceId id) {
     cancel();
+    generation++;
     sourceLoading.clear();
     sourceErrors.remove(id);
     _cache.removeBySource(id);
+    admission.forget(id);
+    _stalled.remove(id);
     items = items.where((item) => item.ref.source != id).toList();
     _nextCursors.remove(id);
     _moreSources.remove(id);
     loading = false;
     loadingMore = false;
+    onChanged();
     return _cacheWrites;
+  }
+
+  void _recordFailure(
+    FeedPublication publication,
+    SourceId id,
+    String message,
+  ) {
+    if (publication.hasPublished(id)) {
+      _stalled.add(id);
+      paginationError = '${id.label}：$message';
+    } else {
+      sourceErrors[id] = message;
+    }
   }
 
   Future<void> retrySource(SourceId id) async {
@@ -334,20 +399,30 @@ class FeedSession {
     try {
       if (id == SourceId.all) throw ArgumentError('全部不是具体数据源');
       final target = selectedSources(id).single;
-      final page = await _feed.fetch(target, channel, searchQuery, '', limit);
+      final publication = FeedPublication([id], previous: items, append: true);
+      await _feed.load(
+        sources: {id: target},
+        selectedSource: id,
+        selectedChannel: channel,
+        query: searchQuery,
+        waitLimitFor: refreshLimit,
+        onPage: (result) {
+          if (version != _requestVersion) return false;
+          return _publish(publication, result);
+        },
+        onFailure: (id, message) {
+          if (version == _requestVersion) {
+            _recordFailure(publication, id, message);
+          }
+        },
+      );
       if (version != _requestVersion) return;
-      final seen = items.map((item) => item.key).toSet();
-      items = [
-        ...items,
-        ...preferences.prepareItems(
-          page.items.where((item) => seen.add(item.key)),
-        ),
-      ];
-      _recordPagination(SourcePage(id, page));
       error = null;
     } catch (failure) {
       if (version == _requestVersion) {
-        sourceErrors[id] = FeedCoordinator.readFailure(failure, limit);
+        sourceErrors[id] = failure is PageLoadFailure
+            ? failure.message
+            : FeedCoordinator.readFailure(failure, limit);
       }
     } finally {
       if (version == _requestVersion) {
@@ -365,21 +440,31 @@ class FeedSession {
     required Duration Function(SourceId) waitLimitFor,
   }) async {
     cancel();
+    generation++;
+    if (clearItems) {
+      admission.reset();
+    } else {
+      readmit([...items, ...hiddenSeenItems]);
+    }
+    _stalled.clear();
     final requestVersion = _requestVersion;
     final selectedSource = source;
     final selectedChannel = channel;
     final query = searchQuery;
     final previousCursors = Map<SourceId, String>.of(_nextCursors);
     final previousMoreSources = Set<SourceId>.of(_moreSources);
-    final providers = selectedSources(selectedSource);
+    final providers = {
+      for (final provider in selectedSources(selectedSource))
+        provider.id: provider,
+    };
     final publication = FeedPublication(
-      providers,
+      providers.keys,
       previous: clearItems ? const [] : items,
     );
     sourceErrors.clear();
     sourceLoading
       ..clear()
-      ..addAll(providers.map((s) => s.id));
+      ..addAll(providers.keys);
     loading = true;
     loadingMore = false;
     error = null;
@@ -399,16 +484,17 @@ class FeedSession {
         query: query,
         waitLimitFor: waitLimitFor,
         onPage: (result) {
-          if (requestVersion != _requestVersion) return;
-          sourceLoading.remove(result.source);
-          _publish(publication, result);
+          if (requestVersion != _requestVersion) return false;
+          final more = _publish(publication, result);
+          if (!more) sourceLoading.remove(result.source);
           notices = publication.notices;
           onChanged();
+          return more && requestVersion == _requestVersion;
         },
         onFailure: (id, message) {
           if (requestVersion != _requestVersion) return;
           sourceLoading.remove(id);
-          sourceErrors[id] = message;
+          _recordFailure(publication, id, message);
           onChanged();
         },
       );
@@ -428,7 +514,10 @@ class FeedSession {
               _saveCache(selectedSource, selectedChannel, publication.merged),
         );
       }
-      if (items.isEmpty && notices.isEmpty) {
+      if (items.isEmpty &&
+          hiddenSeenItems.isEmpty &&
+          notices.isEmpty &&
+          paginationError == null) {
         notices = const <String>['当前频道没有内容'];
       }
     } catch (failure) {
@@ -436,20 +525,26 @@ class FeedSession {
       error = failure is PageLoadFailure
           ? failure.message
           : SourceFailure.from(failure).message;
-      if (items.isNotEmpty) {
+      if (!clearItems) {
         _nextCursors = previousCursors;
         _moreSources = previousMoreSources;
-        notices = const <String>['网络更新失败，当前仍显示已有内容'];
-      } else if (restoreCacheOnFailure && query.isEmpty) {
+      }
+      notices = items.isEmpty ? const ['网络更新失败'] : const ['网络更新失败，当前仍显示已有内容'];
+      if (items.isEmpty &&
+          hiddenSeenItems.isEmpty &&
+          restoreCacheOnFailure &&
+          query.isEmpty) {
         final cached = await settings.feedCache(
           selectedSource,
           selectedChannel,
         );
         if (requestVersion != _requestVersion) return;
         if (cached.isNotEmpty) {
-          items = preferences.prepareItems(cached);
-          notices = <String>['网络读取失败，当前显示上次缓存'];
-          error = null;
+          readmit(cached);
+          if (items.isNotEmpty) {
+            notices = const ['网络读取失败，当前显示上次缓存'];
+            error = null;
+          }
         }
       }
     } finally {
@@ -472,21 +567,36 @@ class FeedSession {
     }
   }
 
-  void _publish(FeedPublication publication, SourcePage result) {
-    items = preferences.prepareItems(
-      publication.publish(
-        result,
-        visible: items,
-        weights: preferences.sourceWeights,
-        readKeys: preferences.readKeys,
-      ),
+  bool _publish(FeedPublication publication, SourcePage result) {
+    final id = result.source;
+    final keep = items
+        .where((item) => publication.append || item.ref.source != id)
+        .map(ContentIdentity.canonicalKey)
+        .toSet();
+    if (!publication.append && !publication.hasPublished(id)) {
+      admission.forget(id);
+    }
+    items = publication.publish(
+      result,
+      visible: items,
+      weights: preferences.sourceWeights,
+      readKeys: preferences.readKeys,
+      admit: (candidates) =>
+          admission.apply(candidates, enabled: supportsSeen, keep: keep),
     );
     _recordPagination(result);
+    _stalled.remove(id);
+    if (publication.hasAdditions(id) || !result.page.hasMore) return false;
+    if (result.canAdvance) return true;
+    _stalled.add(id);
+    paginationError = '${id.label}暂未返回新内容，请点击重试继续加载';
+    return false;
   }
 
-  Future<void> loadMore() async {
+  Future<void> loadMore({bool automatic = false}) async {
     if (loading || loadingMore || _moreSources.isEmpty) return;
     final requestedSources = _moreSources.difference(sourceLoading);
+    if (automatic) requestedSources.removeAll(_stalled);
     if (requestedSources.isEmpty) return;
     final requestVersion = _requestVersion;
     final selectedSource = source;
@@ -497,14 +607,15 @@ class FeedSession {
     // page can advance either. Navigation during this batch keeps that snapshot.
     _remember();
     loadingMore = true;
-    paginationError = null;
+    if (!automatic || _stalled.isEmpty) paginationError = null;
     onChanged();
     try {
-      final providers = selectedSources(
-        selectedSource,
-      ).where((p) => requestedSources.contains(p.id)).toList();
+      final providers = {
+        for (final provider in selectedSources(selectedSource))
+          if (requestedSources.contains(provider.id)) provider.id: provider,
+      };
       final publication = FeedPublication(
-        providers,
+        providers.keys,
         previous: items,
         append: true,
       );
@@ -516,12 +627,13 @@ class FeedSession {
         cursors: cursors,
         waitLimitFor: refreshLimit,
         onPage: (result) {
-          if (requestVersion != _requestVersion) return;
-          _publish(publication, result);
-          if (!publication.hasAdditions(result.source) && result.page.hasMore) {
-            paginationError = '${result.source.label}暂未返回新内容，请点击重试继续加载';
-          }
+          if (requestVersion != _requestVersion) return false;
+          final more = _publish(publication, result);
           onChanged();
+          return more && requestVersion == _requestVersion;
+        },
+        onFailure: (id, _) {
+          if (requestVersion == _requestVersion) _stalled.add(id);
         },
       );
       if (requestVersion != _requestVersion) return;
@@ -560,6 +672,9 @@ class FeedSession {
 
   void _invalidate() {
     cancel();
+    generation++;
+    admission.reset();
+    _stalled.clear();
     sourceLoading.clear();
     sourceErrors.clear();
     loading = false;

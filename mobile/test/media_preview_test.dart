@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -55,7 +56,7 @@ void main() {
     expect(calls.single.method, 'saveImage');
     expect((calls.single.arguments as Map)['urls'], [second.url]);
     await tester.longPress(
-      find.byKey(const Key('media-preview-interactive-viewer')),
+      find.byKey(const ValueKey<String>('media-preview-1')),
     );
     await tester.pumpAndSettle();
     await tester.tap(find.text('分享图片'));
@@ -93,7 +94,7 @@ void main() {
     );
 
     final viewer = tester.widget<InteractiveViewer>(
-      find.byKey(const Key('media-preview-interactive-viewer')),
+      find.byKey(const ValueKey<String>('media-preview-0')),
     );
     final image = tester.widget<ProgressiveSourceNetworkImage>(
       find.byType(ProgressiveSourceNetworkImage),
@@ -128,7 +129,9 @@ void main() {
     const items = [first, second, third, fourth];
     const channel = MethodChannel('mixsocial/core');
     final urls = <String>[];
-    final viewer = find.byKey(const Key('media-preview-interactive-viewer'));
+    Finder viewerAt(int index) =>
+        find.byKey(ValueKey<String>('media-preview-$index'));
+    final viewer = viewerAt(0);
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     setUp(() {
@@ -240,7 +243,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       final transform = tester
-          .widget<InteractiveViewer>(viewer)
+          .widget<InteractiveViewer>(viewerAt(1))
           .transformationController!;
       final a = await tester.startGesture(const Offset(310, 300));
       final b = await tester.startGesture(const Offset(490, 300));
@@ -254,7 +257,7 @@ void main() {
       await a.up();
       await tester.pumpAndSettle();
       expect(transform.value.getMaxScaleOnAxis(), greaterThan(1.5));
-      await tester.drag(viewer, const Offset(-500, 0));
+      await tester.drag(viewerAt(1), const Offset(-500, 0));
       await tester.pumpAndSettle();
       expect(find.text('2/4'), findsOneWidget);
     });
@@ -352,11 +355,154 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(urls, unorderedEquals([first.url, second.url, third.url]));
-      await tester.drag(viewer, const Offset(-600, 0));
+      await tester.drag(viewerAt(1), const Offset(-600, 0));
       await tester.pumpAndSettle();
       expect(urls, unorderedEquals(items.map((item) => item.url)));
       expect(find.text('3/4'), findsOneWidget);
     });
+
+    testWidgets(
+      'swiping to a preloaded neighbor keeps its InteractiveViewer and in-flight fetch',
+      (tester) async {
+        final png = base64Decode(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        );
+        final secondFetch = Completer<Uint8List>();
+        final fetchedUrls = <String>[];
+        final cancelled = <String>[];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'media.cancel') {
+            cancelled.add(call.arguments['requestId'] as String);
+            return null;
+          }
+          expect(call.method, 'media.fetchImage');
+          final url = call.arguments['url'] as String;
+          fetchedUrls.add(url);
+          if (url == second.url) return secondFetch.future;
+          return png;
+        });
+
+        await tester.pumpWidget(
+          const MaterialApp(
+            home: MediaPreviewScreen(
+              source: SourceId.xhs,
+              media: first,
+              mediaItems: [first, second],
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump();
+        expect(fetchedUrls, unorderedEquals([first.url, second.url]));
+        final preloadedElement = tester.element(
+          find.byKey(const ValueKey<String>('media-preview-1'), skipOffstage: false),
+        );
+
+        await tester.drag(viewerAt(0), const Offset(-600, 0));
+        await tester.pumpAndSettle();
+        expect(find.text('2/2'), findsOneWidget);
+        expect(identical(tester.element(viewerAt(1)), preloadedElement), isTrue);
+        expect(cancelled, isEmpty);
+        expect(fetchedUrls.where((url) => url == second.url), hasLength(1));
+
+        secondFetch.complete(png);
+        await tester.pumpAndSettle();
+      },
+    );
+
+    testWidgets(
+      'vertical dismiss locks scrolling, isolates pointers, and aborts on upward long drag',
+      (tester) async {
+        await open(
+          tester,
+          const MediaItem(
+            kind: 'image',
+            url: 'https://img.xhscdn.com/tall-lock',
+            width: 400,
+            height: 2000,
+          ),
+        );
+        ScrollPhysics? pagePhysics() =>
+            tester.widget<PageView>(find.byType(PageView)).physics;
+        ScrollPhysics? longPhysics() => tester
+            .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
+            .physics;
+        final scroll = tester
+            .widget<SingleChildScrollView>(find.byType(SingleChildScrollView))
+            .controller!;
+
+        // Upward drag on a long image before committing dismiss aborts dismiss even if reversed.
+        final upward = await tester.startGesture(const Offset(400, 300));
+        await upward.moveBy(const Offset(0, -10));
+        await tester.pump();
+        await upward.moveBy(const Offset(0, 220));
+        await tester.pump();
+        await upward.up();
+        await tester.pumpAndSettle();
+        expect(viewer, findsOneWidget);
+        expect(scroll.offset, 0);
+
+        // Downward drag from top locks both PageView and SingleChildScrollView while dismissing,
+        // ignores stray pointer events from other pointers, and unlocks after spring-back.
+        final dismiss = await tester.startGesture(const Offset(400, 200));
+        await dismiss.moveBy(const Offset(0, 60));
+        await tester.pump();
+        expect(pagePhysics(), isA<NeverScrollableScrollPhysics>());
+        expect(longPhysics(), isA<NeverScrollableScrollPhysics>());
+
+        tester.binding.handlePointerEvent(
+          const PointerMoveEvent(pointer: 999, position: Offset(400, 500)),
+        );
+        tester.binding.handlePointerEvent(
+          const PointerUpEvent(pointer: 999, position: Offset(400, 500)),
+        );
+        await tester.pump();
+        expect(viewer, findsOneWidget);
+        expect(pagePhysics(), isA<NeverScrollableScrollPhysics>());
+
+        await dismiss.up();
+        await tester.pumpAndSettle();
+        expect(viewer, findsOneWidget);
+        expect(pagePhysics(), isNull);
+        expect(longPhysics(), isA<ClampingScrollPhysics>());
+      },
+    );
+
+    testWidgets(
+      'animated zoom clamps translation within viewport bounds',
+      (tester) async {
+        await open(
+          tester,
+          const MediaItem(
+            kind: 'image',
+            url: 'https://img.xhscdn.com/large',
+            width: 4800,
+            height: 3600,
+          ),
+        );
+        final transform = tester
+            .widget<InteractiveViewer>(viewer)
+            .transformationController!;
+        // Zoomed to 4x and panned to bottom-right corner on default 800x600 surface.
+        transform.value = Matrix4.identity()
+          ..translateByDouble(-2400, -1800, 0, 1)
+          ..scaleByDouble(4, 4, 1, 1);
+        await tester.pump();
+
+        // Tapping 原图 animates from 4x to 2x (4800 / (800 * dpr 3.0) = 2.0);
+        // unclamped translation would be (-1000, -750), exposing black void.
+        await tester.tap(find.text('原图'));
+        await tester.pumpAndSettle();
+        final scale = transform.value.getMaxScaleOnAxis();
+        final tx = transform.value.storage[12];
+        final ty = transform.value.storage[13];
+        expect(scale, closeTo(2.0, 0.01));
+        expect(tx, inInclusiveRange(800 * (1 - scale) - 0.01, 0.01));
+        expect(ty, inInclusiveRange(600 * (1 - scale) - 0.01, 0.01));
+        expect(tx, closeTo(-800.0, 0.01));
+        expect(ty, closeTo(-600.0, 0.01));
+      },
+    );
 
     testWidgets('detail preloads next image and flies the active Hero', (
       tester,

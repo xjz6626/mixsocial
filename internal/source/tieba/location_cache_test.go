@@ -147,3 +147,79 @@ func TestForumBatchReturnsBeforeParentDeadline(t *testing.T) {
 		t.Fatalf("batch=%+v err=%v ctx=%v", page, err, ctx.Err())
 	}
 }
+
+func TestDirectoryFirstCallerCancellationDoesNotCancelOtherWaiters(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	p := New(Config{Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-r.Context().Done():
+			return nil, r.Context().Err()
+		case <-release:
+			return jsonHTTPResponse(r, `{"like_forum":[{"forum_name":"go"}]}`), nil
+		}
+	})}})
+	p.session = sessionData{BDUSS: "session"}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	first, stop := context.WithCancel(ctx)
+	defer stop()
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.FollowingForums(first)
+		done <- err
+		close(release)
+	}()
+	<-started
+	timer := time.AfterFunc(20*time.Millisecond, stop)
+	defer timer.Stop()
+	following, err := p.ForumFollowing(ctx, "go")
+	if firstErr := <-done; !errors.Is(firstErr, context.Canceled) {
+		t.Fatalf("first caller: %v", firstErr)
+	}
+	if err != nil || !following || calls.Load() != 1 {
+		t.Fatalf("following=%v err=%v requests=%d", following, err, calls.Load())
+	}
+}
+
+func TestDirectoryCancelledOnCloseOrLastWaiterExit(t *testing.T) {
+	for _, op := range []string{"close", "cancel"} {
+		t.Run(op, func(t *testing.T) {
+			started := make(chan context.Context, 1)
+			p := New(Config{Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				started <- r.Context()
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			})}})
+			p.session = sessionData{BDUSS: "session"}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { _, err := p.FollowingForums(ctx); done <- err }()
+			fetch := <-started
+			if op == "close" {
+				if err := p.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				cancel()
+			}
+			select {
+			case <-fetch.Done():
+			case <-time.After(time.Second):
+				t.Fatal("directory request still running")
+			}
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("caller: %v", err)
+			}
+			p.sessionMu.RLock()
+			defer p.sessionMu.RUnlock()
+			if p.directory != nil {
+				t.Fatal("directory still attached")
+			}
+		})
+	}
+}

@@ -53,6 +53,8 @@ class _XhsSource implements XhsWebSource {
   Future<FeedPage> search(String query, {String cursor = ''}) =>
       browse(FeedChannel.recommend, cursor: cursor);
   final cursors = <String>[];
+  final pages = <String, FeedPage>{};
+  final errors = <String, Object>{};
 
   @override
   SourceId get id => SourceId.xhs;
@@ -63,6 +65,10 @@ class _XhsSource implements XhsWebSource {
   @override
   Future<FeedPage> browse(FeedChannel channel, {String cursor = ''}) {
     cursors.add(cursor);
+    if (errors.containsKey(cursor)) {
+      return Future<FeedPage>.error(errors[cursor]!);
+    }
+    if (pages.containsKey(cursor)) return Future.value(pages[cursor]!);
     return nextBrowse!.future;
   }
 
@@ -178,6 +184,167 @@ void main() {
 
   final accountChanged = throwsA(
     isA<StateError>().having((e) => e.message, 'message', contains('账号已切换')),
+  );
+
+  FeedPage page(String id, String next, {SourceId source = SourceId.xhs}) =>
+      FeedPage(
+        items: [_item(source, id)],
+        nextCursor: next,
+        hasMore: next.isNotEmpty,
+      );
+
+  test(
+    'repeated manual refresh stays visible until hiding is enabled',
+    () async {
+      controller.source = SourceId.xhs;
+      xhs.pages[''] = page('same', '');
+      await controller.manualRefresh();
+      controller.recordExposure(controller.items.single);
+      await controller.manualRefresh();
+      expect(controller.items.single.title, 'same');
+      await controller.setHideSeen(true);
+      expect(controller.items, isEmpty);
+      expect(controller.hiddenSeenItems.single.title, 'same');
+      controller.showSeenTemporarily();
+      expect(controller.items.single.title, 'same');
+      expect(controller.hideSeen, isTrue);
+      expect(xhs.cursors, ['', '']);
+      await controller.manualRefresh();
+      expect(controller.items, isEmpty);
+      await controller.setHideSeen(false);
+      expect(controller.items.single.title, 'same');
+    },
+  );
+
+  test(
+    'three rejected pages stop, reveal without network, and resume at next cursor',
+    () async {
+      controller.source = SourceId.xhs;
+      await controller.setHideSeen(true);
+      for (var i = 0; i < 3; i++) {
+        controller.recordExposure(_item(SourceId.xhs, 'seen$i'));
+        xhs.pages[i == 0 ? '' : '$i'] = page('seen$i', '${i + 1}');
+      }
+      xhs.pages['3'] = page('new', '');
+      await controller.refresh();
+      expect(xhs.cursors, ['', '1', '2']);
+      expect(controller.items, isEmpty);
+      expect(controller.hiddenSeenItems, hasLength(3));
+      expect(controller.hasMore, isTrue);
+      controller.showSeenTemporarily();
+      expect(controller.items.map((e) => e.title), ['seen0', 'seen1', 'seen2']);
+      expect(xhs.cursors, hasLength(3));
+      await controller.loadMore();
+      expect(xhs.cursors.last, '3');
+      expect(controller.items.last.title, 'new');
+      expect(controller.hasMore, isFalse);
+    },
+  );
+
+  test(
+    'blocked pages top up until visible, cursor cycles and repeated raw sets stop early',
+    () async {
+      controller.source = SourceId.xhs;
+      await controller.setKeywordBlocked('skip', true);
+      xhs.pages[''] = page('skip1', 'a');
+      xhs.pages['a'] = page('skip2', 'b');
+      xhs.pages['b'] = page('ok', 'c');
+      await controller.refresh();
+      expect(controller.items.single.title, 'ok');
+      expect(controller.hiddenSeenItems, isEmpty);
+      xhs.pages['c'] = page('skip3', 'd');
+      xhs.pages['d'] = page('skip4', 'c');
+      await controller.loadMore();
+      expect(xhs.cursors, ['', 'a', 'b', 'c', 'd']);
+      expect(controller.paginationError, isNotNull);
+      xhs.cursors.clear();
+      xhs.pages['a'] = page('skip1', 'b');
+      await controller.manualRefresh();
+      expect(xhs.cursors, ['', 'a']);
+      expect(controller.items, isEmpty);
+    },
+  );
+
+  test(
+    'a stalled provider leaves healthy automatic pagination active',
+    () async {
+      xhs.pages[''] = page('x', 'a');
+      xhs.pages['a'] = page('x', 'a');
+      tieba.nextBrowse = Completer<FeedPage>()
+        ..complete(page('t1', 'b', source: SourceId.tieba));
+      await controller.refresh();
+      tieba.nextBrowse = Completer<FeedPage>()
+        ..complete(page('t2', 'c', source: SourceId.tieba));
+      await controller.loadMore(automatic: true);
+      expect(controller.paginationError, isNotNull);
+      tieba.nextBrowse = Completer<FeedPage>()
+        ..complete(page('t3', '', source: SourceId.tieba));
+      await controller.loadMore(automatic: true);
+      expect(controller.items.map((e) => e.title), ['t1', 'x', 't2', 't3']);
+      expect(xhs.cursors, ['', 'a']);
+    },
+  );
+
+  testWidgets(
+    'only visible home cards qualify after 800ms and caught-up actions reveal without fetching',
+    (tester) async {
+      controller.source = SourceId.xhs;
+      controller.layout = FeedLayout.list;
+      final items = List.generate(20, (i) => _item(SourceId.xhs, 'card$i'));
+      controller.items = items;
+      await tester.pumpWidget(
+        MaterialApp(home: HomeScreen(controller: controller)),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 799));
+      expect(controller.seenStore.isSeen(items.first), isFalse);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(controller.seenStore.isSeen(items.first), isTrue);
+      expect(controller.seenStore.isSeen(items.last), isFalse);
+      controller.items = [items.first];
+      await tester.tap(find.text('隐藏已看'));
+      await tester.pumpAndSettle();
+      expect(find.text('已隐藏 1 条看过的内容'), findsOneWidget);
+      expect(find.text('已经刷完最新内容'), findsOneWidget);
+      expect(find.text('继续加载'), findsOneWidget);
+      await tester.tap(find.text('显示已看内容'));
+      await tester.pumpAndSettle();
+      expect(find.text('card0'), findsOneWidget);
+      expect(xhs.cursors, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'inactive time breaks a masonry exposure and reporting is once per generation',
+    (tester) async {
+      controller.source = SourceId.xhs;
+      final card = _item(SourceId.xhs, 'visible');
+      controller.items = [card];
+      await tester.pumpWidget(
+        MaterialApp(home: HomeScreen(controller: controller)),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump(const Duration(seconds: 1));
+      expect(controller.seenStore.isSeen(card), isFalse);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 799));
+      expect(controller.seenStore.isSeen(card), isFalse);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(controller.seenStore.isSeen(card), isTrue);
+      controller.markUnread(card);
+      await controller.setHideSeen(false);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(controller.seenStore.isSeen(card), isFalse);
+      xhs.pages[''] = page('visible', '');
+      await controller.manualRefresh();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 800));
+      expect(controller.seenStore.isSeen(card), isTrue);
+    },
   );
 
   test('old account mutations cannot update a replacement feed', () async {
@@ -846,4 +1013,144 @@ void main() {
     expect(xhs.cursors.last, 'xhs-next');
     expect(controller.items.map((item) => item.ref.id), contains('xhs-next'));
   });
+
+  test(
+    'top-up failure after an all-seen page preserves page-2 cursor and surfaces paginationError',
+    () async {
+      controller.source = SourceId.xhs;
+      xhs.pages[''] = page('initial', 'old-cursor');
+      await controller.refresh();
+      await controller.setHideSeen(true);
+      final seen = _item(SourceId.xhs, 'seen1');
+      controller.recordExposure(seen);
+      xhs.cursors.clear();
+      xhs.pages
+        ..clear()
+        ..[''] = page('seen1', 'page2');
+      xhs.errors['page2'] = StateError('offline');
+
+      await controller.refresh();
+
+      expect(controller.items, isEmpty);
+      expect(controller.hiddenSeenItems.single.ref.id, 'seen1');
+      expect(controller.error, isNull);
+      expect(controller.paginationError, contains('小红书'));
+      expect(controller.notices, isNot(contains('当前频道没有内容')));
+      expect(controller.hasMore, isTrue);
+
+      xhs.errors.remove('page2');
+      xhs.nextBrowse = Completer<FeedPage>()..complete(page('fresh', ''));
+      await controller.loadMore();
+      expect(xhs.cursors, ['', 'page2', 'page2']);
+      expect(controller.items.single.ref.id, 'fresh');
+      expect(controller.paginationError, isNull);
+    },
+  );
+
+  test(
+    'refresh failure preserves error when restored cache is completely hidden by seen filter',
+    () async {
+      controller.source = SourceId.xhs;
+      final cached = _item(SourceId.xhs, 'cached-seen');
+      controller.recordExposure(cached);
+      await controller.setHideSeen(true);
+      await settings.saveFeedCache(SourceId.xhs, FeedChannel.recommend, [
+        cached,
+      ]);
+      xhs.nextBrowse = Completer<FeedPage>()
+        ..completeError(StateError('offline'));
+
+      await controller.refresh();
+
+      expect(controller.items, isEmpty);
+      expect(controller.hiddenSeenItems.single.ref.id, 'cached-seen');
+      expect(controller.error, contains('网络暂时不可用'));
+      expect(controller.notices, const ['网络更新失败']);
+    },
+  );
+
+  test('manualRefresh failure does not restore previous cursors', () async {
+    controller.source = SourceId.xhs;
+    xhs.pages[''] = page('first', 'page2');
+    await controller.refresh();
+    expect(controller.hasMore, isTrue);
+
+    xhs.pages.clear();
+    xhs.nextBrowse = Completer<FeedPage>()
+      ..completeError(StateError('offline'));
+    await controller.manualRefresh();
+
+    expect(controller.items, isEmpty);
+    expect(controller.hasMore, isFalse);
+    expect(controller.error, contains('网络暂时不可用'));
+    expect(controller.notices, const ['网络更新失败']);
+  });
+
+  testWidgets(
+    'HomeFeedBody surfaces paginationError on empty feed even with hidden seen items and retries loadMore',
+    (tester) async {
+      controller.source = SourceId.xhs;
+      await controller.setHideSeen(true);
+      final seen = _item(SourceId.xhs, 'seen1');
+      controller.recordExposure(seen);
+      xhs.pages[''] = page('seen1', 'page2');
+      xhs.errors['page2'] = StateError('offline');
+      await controller.refresh();
+
+      await tester.pumpWidget(
+        MaterialApp(home: HomeScreen(controller: controller)),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('内容加载失败'), findsOneWidget);
+      expect(find.text(controller.paginationError!), findsOneWidget);
+      expect(find.text('已经刷完最新内容'), findsNothing);
+      expect(find.text('已隐藏 1 条看过的内容'), findsOneWidget);
+
+      xhs.errors.remove('page2');
+      xhs.nextBrowse = Completer<FeedPage>()..complete(page('recovered', ''));
+      await tester.tap(find.text('重新加载'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('recovered'), findsOneWidget);
+      expect(find.text('内容加载失败'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'collapsed ad stubs are skipped from viewport exposure until revealed and adFilterVersion updates tracking',
+    (tester) async {
+      controller.source = SourceId.xhs;
+      controller.layout = FeedLayout.list;
+      final ad = FeedItem(
+        ref: const ContentRef(source: SourceId.xhs, id: 'ad1'),
+        title: '品牌合作广告内容',
+        commercialSignals: const CommercialSignals(explicitAd: true),
+        author: const Author(
+          ref: ProfileRef(source: SourceId.xhs, id: 'ad-author'),
+          id: 'ad-author',
+          name: '广告主',
+        ),
+        stats: const ItemStats(),
+      );
+      final normal = _item(SourceId.xhs, 'normal1');
+      controller.items = [ad, normal];
+
+      await tester.pumpWidget(
+        MaterialApp(home: HomeScreen(controller: controller)),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 900));
+
+      expect(controller.seenStore.isSeen(normal), isTrue);
+      expect(controller.seenStore.isSeen(ad), isFalse);
+
+      await tester.tap(find.text('查看一次'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 799));
+      expect(controller.seenStore.isSeen(ad), isFalse);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(controller.seenStore.isSeen(ad), isTrue);
+    },
+  );
 }

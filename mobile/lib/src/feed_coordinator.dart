@@ -2,10 +2,12 @@ import 'dart:async';
 import 'package:mixsocial_core/mixsocial_core.dart';
 
 import 'models.dart';
+import 'seen_store.dart';
 import 'source.dart';
 import 'source_diagnostics.dart';
 
 class FeedCoordinator {
+  static const _pageLimit = 3;
   final _requests = <CoreRequest>{};
 
   void cancel() {
@@ -48,9 +50,9 @@ class FeedCoordinator {
     required FeedChannel selectedChannel,
     required String query,
     Map<SourceId, String> cursors = const <SourceId, String>{},
-    required List<FeedSource> sources,
+    required Map<SourceId, FeedSource> sources,
     required Duration Function(SourceId) waitLimitFor,
-    void Function(SourcePage)? onPage,
+    required bool Function(SourcePage) onPage,
     void Function(SourceId, String)? onFailure,
   }) async {
     if (sources.isEmpty) {
@@ -60,37 +62,72 @@ class FeedCoordinator {
     final batchId = sourceDiagnostics.beginLoad(selectedSource);
     final batchClock = Stopwatch()..start();
     final results = await Future.wait<_PageResult>(
-      sources.map((FeedSource item) async {
-        final waitLimit = waitLimitFor(item.id);
+      sources.entries.map((entry) async {
+        final id = entry.key;
+        final item = entry.value;
+        final waitLimit = waitLimitFor(id);
         final sourceClock = Stopwatch()..start();
-        late final FeedPage page;
-        try {
-          final cursor = cursors[item.id] ?? '';
-          page = await fetch(item, selectedChannel, query, cursor, waitLimit);
-        } catch (error) {
+        var cursor = cursors[id] ?? '';
+        final visited = <String>{cursor};
+        final rawPages = <Set<String>>[];
+        final notices = <String>{};
+        SourcePage? lastResult;
+        for (var attempt = 0; attempt < _pageLimit; attempt++) {
+          late final FeedPage page;
+          try {
+            page = await fetch(item, selectedChannel, query, cursor, waitLimit);
+          } catch (error) {
+            sourceDiagnostics.recordLoad(
+              batchId,
+              id,
+              _timeout(error) ? 'timeout' : 'failed',
+              sourceClock.elapsed,
+            );
+            if (error is! MixsocialCoreException || !error.cancelled) {
+              sourceDiagnostics.record(id, '读取内容', error);
+            }
+            final message = readFailure(error, waitLimit);
+            onFailure?.call(id, message);
+            // Only a first-page failure can restore the previous cursor.
+            return _PageResult(
+              lastResult,
+              '${id.label}：$message',
+              lastResult == null ? id : null,
+            );
+          }
           sourceDiagnostics.recordLoad(
             batchId,
-            item.id,
-            _timeout(error) ? 'timeout' : 'failed',
+            id,
+            'ready',
             sourceClock.elapsed,
+            itemCount: page.items.length,
           );
-          if (error is! MixsocialCoreException || !error.cancelled) {
-            sourceDiagnostics.record(item.id, '读取内容', error);
-          }
-          final message = readFailure(error, waitLimit);
-          onFailure?.call(item.id, message);
-          return _PageResult(null, '${item.id.label}：$message', item.id);
+          notices.addAll(page.notices);
+          final raw = page.items.map(ContentIdentity.canonicalKey).toSet();
+          final repeated = rawPages.any(
+            (prior) => prior.length == raw.length && prior.containsAll(raw),
+          );
+          rawPages.add(raw);
+          cursor = page.nextCursor;
+          final canAdvance =
+              page.hasMore &&
+              cursor.isNotEmpty &&
+              !repeated &&
+              visited.add(cursor) &&
+              attempt + 1 < _pageLimit;
+          lastResult = SourcePage(
+            id,
+            FeedPage(
+              items: page.items,
+              hasMore: page.hasMore,
+              nextCursor: cursor,
+              notices: notices.toList(),
+            ),
+            canAdvance: canAdvance,
+          );
+          if (!onPage(lastResult) || !canAdvance) break;
         }
-        sourceDiagnostics.recordLoad(
-          batchId,
-          item.id,
-          'ready',
-          sourceClock.elapsed,
-          itemCount: page.items.length,
-        );
-        final result = SourcePage(item.id, page);
-        onPage?.call(result);
-        return _PageResult(result, null);
+        return _PageResult(lastResult, null);
       }),
     );
     final pages = results
@@ -124,12 +161,12 @@ class FeedCoordinator {
 /// replaces one provider at a time. Pagination keeps the existing prefix fixed.
 class FeedPublication {
   FeedPublication(
-    List<FeedSource> sources, {
+    Iterable<SourceId> sources, {
     List<FeedItem> previous = const [],
     this.append = false,
-  }) : _order = sources.map((source) => source.id).toList(),
+  }) : _order = sources.toList(),
        _prefix = append
-           ? previous.map((item) => item.key).toSet()
+           ? previous.map(ContentIdentity.canonicalKey).toSet()
            : <String>{} {
     if (!append) {
       for (final item in previous) {
@@ -145,27 +182,30 @@ class FeedPublication {
   final _notices = <SourceId, List<String>>{};
   List<FeedItem> merged = [];
   List<String> get notices => [for (final id in _order) ...?_notices[id]];
-  bool hasAdditions(SourceId id) => _groups[id]!.isNotEmpty;
+  final _additions = <SourceId>{};
+  bool hasAdditions(SourceId id) => _additions.contains(id);
+  bool hasPublished(SourceId id) => _notices.containsKey(id);
 
   List<FeedItem> publish(
     SourcePage result, {
     required List<FeedItem> visible,
     required Map<SourceId, int> weights,
     required Set<String>? readKeys,
+    required List<FeedItem> Function(List<FeedItem>) admit,
   }) {
     if (append) {
       // A retry can publish outside this batch. Only replace the additions
       // produced by this pagination batch when re-interleaving the pages.
-      final published = merged.map((item) => item.key).toSet();
+      final published = merged.map(ContentIdentity.canonicalKey).toSet();
       _prefix.addAll(
         visible
-            .map((item) => item.key)
+            .map(ContentIdentity.canonicalKey)
             .where((key) => !published.contains(key)),
       );
     }
     final seen = Set.of(_prefix);
     _groups[result.source] = result.page.items
-        .where((item) => seen.add(item.key))
+        .where((item) => seen.add(ContentIdentity.canonicalKey(item)))
         .toList();
     _notices[result.source] = result.page.notices;
     merged = _mix(
@@ -176,13 +216,23 @@ class FeedPublication {
     // Retain confirmed interactions made while other providers were loading.
     final live = {
       for (final item in visible)
-        if (item.ref.source != result.source) item.key: item,
+        if (item.ref.source != result.source)
+          ContentIdentity.canonicalKey(item): item,
     };
-    return [
+    final admitted = admit([
       for (final item in visible)
-        if (_prefix.contains(item.key)) item,
-      for (final item in merged) live[item.key] ?? item,
-    ];
+        if (_prefix.contains(ContentIdentity.canonicalKey(item))) item,
+      for (final item in merged)
+        live[ContentIdentity.canonicalKey(item)] ?? item,
+    ]);
+    if (admitted.any(
+      (item) =>
+          item.ref.source == result.source &&
+          !_prefix.contains(ContentIdentity.canonicalKey(item)),
+    )) {
+      _additions.add(result.source);
+    }
+    return admitted;
   }
 
   static List<FeedItem> _mix(
@@ -226,7 +276,8 @@ class _PageResult {
 }
 
 class SourcePage {
-  const SourcePage(this.source, this.page);
+  const SourcePage(this.source, this.page, {this.canAdvance = false});
+  final bool canAdvance;
   final SourceId source;
   final FeedPage page;
 }

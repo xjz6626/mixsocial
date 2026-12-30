@@ -23,6 +23,9 @@ class DetailActionMenu extends StatefulWidget {
     required this.controller,
     required this.item,
     required this.detail,
+    this.initialItem,
+    this.comments,
+    this.onAdMarked,
     required this.working,
     required this.completed,
     required this.continueFloor,
@@ -38,6 +41,9 @@ class DetailActionMenu extends StatefulWidget {
   final MixsocialController controller;
   final FeedItem item;
   final FeedDetail? detail;
+  final FeedItem? initialItem;
+  final List<FeedComment>? comments;
+  final VoidCallback? onAdMarked;
   final bool working;
   final bool completed;
   final int continueFloor;
@@ -214,6 +220,76 @@ class _DetailActionMenuState extends State<DetailActionMenu> {
     if (!blocked) Navigator.pop(context);
   }
 
+  Future<void> _toggleAdMark() async {
+    final feedback = widget.controller.settings.adFeedback;
+    final card = widget.initialItem ?? _item;
+    final wasConfirmed = feedback.isConfirmed(card.key);
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    try {
+      if (wasConfirmed) {
+        await feedback.undo(card);
+      } else {
+        await feedback.mark(
+          card,
+          detail: widget.detail,
+          comments: widget.comments,
+        );
+        widget.onAdMarked?.call();
+      }
+    } catch (error) {
+      sourceDiagnostics.record(card.ref.source, '更新软广标记', error);
+      if (mounted) {
+        showDetailMessage(
+          context,
+          '更新软广标记失败：${safeLocalMessage(error)}',
+          error: true,
+        );
+      }
+      return;
+    }
+    if (messenger == null || !messenger.mounted) return;
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(wasConfirmed ? '已撤销软广标记' : '已标记为软广'),
+          action: SnackBarAction(
+            label: '撤销',
+            onPressed: () {
+              final future = wasConfirmed
+                  ? feedback.mark(
+                      card,
+                      detail: widget.detail,
+                      comments: widget.comments,
+                    )
+                  : feedback.undo(card);
+              unawaited(
+                future.then(
+                  (_) {
+                    if (wasConfirmed) widget.onAdMarked?.call();
+                  },
+                  onError: (Object error) {
+                    sourceDiagnostics.record(card.ref.source, '更新软广标记', error);
+                    if (messenger.mounted) {
+                      messenger
+                        ..hideCurrentSnackBar()
+                        ..showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              '撤销软广操作失败：${safeLocalMessage(error)}',
+                            ),
+                          ),
+                        );
+                    }
+                  },
+                ),
+              );
+            },
+          ),
+        ),
+      );
+  }
+
   @override
   Widget build(BuildContext context) => PopupMenuButton<String>(
     tooltip: '更多操作',
@@ -229,6 +305,17 @@ class _DetailActionMenuState extends State<DetailActionMenu> {
                 : '屏蔽作者',
           ),
         ),
+      PopupMenuItem<String>(
+        value: 'markAd',
+        onTap: () => unawaited(_toggleAdMark()),
+        child: Text(
+          widget.controller.settings.adFeedback.isConfirmed(
+                (widget.initialItem ?? _item).key,
+              )
+              ? '撤销软广标记'
+              : '标记为软广',
+        ),
+      ),
       ..._offline.entries(context, widget.controller, widget.detail),
       if (widget.continueFloor > 0)
         PopupMenuItem(

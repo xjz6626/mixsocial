@@ -46,7 +46,7 @@ func pageFromResponse(response map[string]any, cursor string, offset int) domain
 		page.HasMore = true
 		return page
 	}
-	if !end && len(items) > 0 {
+	if !end && len(data) > 0 {
 		page.NextCursor = strconv.Itoa(offset + len(data))
 		page.HasMore = true
 	}
@@ -65,6 +65,9 @@ func itemsFromSlice(data []any) []domain.Item {
 	items := make([]domain.Item, 0, len(data))
 	for _, rawValue := range data {
 		raw := mapValue(rawValue)
+		if adWrapper(raw) {
+			continue
+		}
 		if item, ok := itemFromActivity(raw); ok {
 			items = append(items, item)
 		}
@@ -77,10 +80,127 @@ func itemsFromSlice(data []any) []domain.Item {
 	return items
 }
 
+func adWrapper(raw map[string]any) bool {
+	for _, key := range []string{"type", "card_type", "cardType"} {
+		switch strings.ToLower(strings.TrimSpace(stringValue(raw[key]))) {
+		case "ad", "feed_advert", "commercial":
+			return true
+		}
+	}
+	return false
+}
+
+func marked(raw map[string]any, keys ...string) bool {
+	for _, key := range keys {
+		if positiveMarker(raw[key], key == "mcn") {
+			return true
+		}
+	}
+	return false
+}
+
+func positiveMarker(value any, allowText bool) bool {
+	switch v := value.(type) {
+	case map[string]any:
+		for _, child := range v {
+			if positiveMarker(child, true) {
+				return true
+			}
+		}
+	case []any:
+		for _, child := range v {
+			if positiveMarker(child, true) {
+				return true
+			}
+		}
+	case string:
+		text := strings.TrimSpace(v)
+		if number, err := strconv.ParseFloat(text, 64); err == nil {
+			return number > 0
+		}
+		return boolValue(text) || (allowText && text != "" && !strings.EqualFold(text, "false"))
+	case bool:
+		return v
+	default:
+		return int64Value(v) > 0
+	}
+	return false
+}
+
+var paidPhrase = regexp.MustCompile(`盐选专栏|盐选故事|开通盐选|盐选会员专享|付费专栏`)
+var paidCard = regexp.MustCompile(`(?i)\b(?:data-(?:type|card-type|draft-type)|class)\s*=\s*["'](?:paid|vip|yanxuan)(?:[_-]?(?:card|content))?["']`)
+var commercialCard = regexp.MustCompile(`(?i)\b(?:data-(?:type|card-type|draft-type)|class)\s*=\s*["'](?:goods|ecommerce|mcn)(?:[_-]?card)?["']`)
+
+func extractCommercial(raw map[string]any, existing *domain.CommercialSignals) *domain.CommercialSignals {
+	var signals domain.CommercialSignals
+	if existing != nil {
+		signals = *existing
+	}
+	signals.PaidContent = signals.PaidContent || marked(raw, "is_paid", "paid", "paid_content", "paid_info", "is_vip", "vip", "vip_info",
+		"is_pay", "is_paid_content", "is_vip_content", "is_salt", "is_yanxuan", "paywall")
+	signals.MCN = signals.MCN || marked(raw, "mcn", "mcn_info", "is_mcn") || marked(mapValue(raw["author"]), "mcn", "mcn_info", "is_mcn")
+	signals.ExplicitAd = signals.ExplicitAd || marked(raw, "is_ad", "isAd")
+	signals.Sponsored = signals.Sponsored || marked(raw, "sponsored", "is_sponsored")
+	signals.Pinned = signals.Pinned || marked(raw, "is_pinned", "is_top")
+	signals.ProductCard = signals.ProductCard || marked(raw, "goods", "goods_card", "ecommerce", "ecommerce_card", "mcn_card")
+	cardKind := func(card map[string]any) string {
+		return strings.ToLower(firstString(card["card_type"], card["cardType"], card["type"]))
+	}
+	recordKind := func(kind string) {
+		switch kind {
+		case "goods", "goods_card", "ecommerce", "ecommerce_card":
+			signals.ProductCard = true
+		case "mcn", "mcn_card":
+			signals.MCN, signals.ProductCard = true, true
+		case "paid", "vip", "yanxuan":
+			signals.PaidContent = true
+		}
+	}
+	recordKind(cardKind(raw))
+	var scan func(any)
+	scan = func(value any) {
+		switch v := value.(type) {
+		case string:
+			if strings.Contains(v, "//") {
+				signals.AddLinks(html.UnescapeString(imageTagPattern.ReplaceAllString(v, "")))
+			}
+			if commercialCard.MatchString(v) {
+				signals.ProductCard = true
+			}
+			if paidPhrase.MatchString(v) || paidCard.MatchString(v) {
+				signals.PaidContent = true
+			}
+		case []any:
+			for _, child := range v {
+				scan(child)
+			}
+		case map[string]any:
+			kind := cardKind(v)
+			if kind == "image" || kind == "video" {
+				return
+			}
+			recordKind(kind)
+			for _, key := range []string{"content", "text", "url", "href", "link", "title", "description", "card", "cards"} {
+				scan(v[key])
+			}
+		}
+	}
+	for _, key := range []string{"title", "content", "detail", "description", "excerpt", "excerpt_new", "highlight", "cards", "card", "goods", "goods_card", "ecommerce", "ecommerce_card", "mcn_card"} {
+		scan(raw[key])
+	}
+	return signals.Optional()
+}
+
 func itemFromActivity(raw map[string]any) (domain.Item, bool) {
+	if adWrapper(raw) {
+		return domain.Item{}, false
+	}
 	target := mapValue(raw["target"])
 	if len(target) == 0 {
 		target = mapValue(raw["object"])
+	}
+	if adWrapper(target) {
+		return domain.Item{}, false
 	}
 	if nested := mapValue(target["object"]); len(nested) > 0 {
 		target = nested
@@ -94,12 +214,16 @@ func itemFromActivity(raw map[string]any) (domain.Item, bool) {
 			target["comment_count"] = firstValue(reaction["answer_num"], reaction["new_answer_num"])
 		}
 	}
-	if len(target) == 0 {
+	wrapped := len(target) > 0
+	if !wrapped {
 		target = raw
 	}
 	item, ok := itemFromTarget(target)
 	if !ok {
 		return domain.Item{}, false
+	}
+	if wrapped {
+		item.CommercialSignals = extractCommercial(raw, item.CommercialSignals)
 	}
 	if item.Summary == "" {
 		highlight := mapValue(raw["highlight"])
@@ -112,6 +236,9 @@ func itemFromActivity(raw map[string]any) (domain.Item, bool) {
 }
 
 func itemFromTarget(target map[string]any) (domain.Item, bool) {
+	if adWrapper(target) {
+		return domain.Item{}, false
+	}
 	kind := normalizedKind(stringValue(target["type"]))
 	if kind == "" {
 		kind = kindFromURL(stringValue(target["url"]))
@@ -129,6 +256,7 @@ func itemFromTarget(target map[string]any) (domain.Item, bool) {
 		authorData = mapValue(target["creator"])
 	}
 	author := authorFromMap(authorData)
+	signals := extractCommercial(target, nil)
 	title := textValue(firstValue(target["title"], question["title"], target["name"]))
 	summary := contentText(firstValue(target["excerpt_new"], target["excerpt"], target["description"], target["detail"], target["content"]))
 	if title == "" {
@@ -146,7 +274,7 @@ func itemFromTarget(target map[string]any) (domain.Item, bool) {
 			Source: domain.SourceZhihu, ID: id, ParentID: parentID, Token: kind, Kind: kind,
 			URL: contentURL(kind, id, parentID),
 		},
-		Title: title, Summary: summary, Author: author,
+		Title: title, Summary: summary, Author: author, CommercialSignals: signals,
 		Location:    ipInfo(target),
 		PublishedAt: unixTime(firstValue(target["created_time"], target["created"], target["published_time"])),
 		Stats: domain.Stats{
@@ -193,6 +321,9 @@ func answerPage(response map[string]any, questionID, cursor string) domain.Page 
 	page := domain.Page{}
 	for _, value := range sliceValue(response["data"]) {
 		answer := cloneMap(mapValue(value))
+		if adWrapper(answer) {
+			continue
+		}
 		answer["type"] = "answer"
 		if item, ok := itemFromTarget(answer); ok {
 			item.Ref.ParentID = questionID
@@ -271,14 +402,15 @@ func commentFromMap(raw map[string]any, kind, contentID, parentCommentID string)
 	}
 	commentID := stringValue(raw["id"])
 	comment := domain.Comment{
-		Ref:         domain.Ref{Source: domain.SourceZhihu, ID: commentID, ParentID: contentID, Token: kind},
-		Author:      authorFromMap(authorData),
-		Body:        contentText(raw["content"]),
-		Location:    commentLocation(raw),
-		PublishedAt: unixTime(firstValue(raw["created_time"], raw["created"])),
-		Likes:       int64Value(firstValue(raw["vote_count"], raw["like_count"])),
-		ReplyCount:  int64Value(raw["child_comment_count"]),
-		Media:       mediaFromContent(raw["content"]),
+		CommercialSignals: extractCommercial(raw, nil),
+		Ref:               domain.Ref{Source: domain.SourceZhihu, ID: commentID, ParentID: contentID, Token: kind},
+		Author:            authorFromMap(authorData),
+		Body:              contentText(raw["content"]),
+		Location:          commentLocation(raw),
+		PublishedAt:       unixTime(firstValue(raw["created_time"], raw["created"])),
+		Likes:             int64Value(firstValue(raw["vote_count"], raw["like_count"])),
+		ReplyCount:        int64Value(raw["child_comment_count"]),
+		Media:             mediaFromContent(raw["content"]),
 	}
 	if parentCommentID != "" {
 		comment.Ref.ParentID = parentCommentID

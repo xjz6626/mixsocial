@@ -179,10 +179,12 @@ class HomeSourceSelector extends StatelessWidget {
 class HomeChannelSelector extends StatelessWidget {
   const HomeChannelSelector({
     super.key,
+    required this.controller,
     required this.selected,
     required this.onSelected,
   });
 
+  final MixsocialController controller;
   final FeedChannel selected;
   final ValueChanged<FeedChannel> onSelected;
 
@@ -191,48 +193,55 @@ class HomeChannelSelector extends StatelessWidget {
     return Material(
       color: Colors.transparent,
       child: Row(
-        children: FeedChannel.values
-            .map(
-              (FeedChannel channel) => Expanded(
-                child: InkWell(
-                  key: Key('channel-${channel.id}'),
-                  onTap: () => onSelected(channel),
-                  child: SizedBox(
-                    height: 44,
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.end,
-                      children: <Widget>[
-                        Text(
-                          channel.label,
-                          style: Theme.of(context).textTheme.labelLarge
-                              ?.copyWith(
-                                color: selected == channel
-                                    ? Theme.of(context).colorScheme.primary
-                                    : Theme.of(
-                                        context,
-                                      ).colorScheme.onSurfaceVariant,
-                                fontWeight: selected == channel
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
-                              ),
+        children: [
+          for (final channel in FeedChannel.values)
+            Expanded(
+              child: InkWell(
+                key: Key('channel-${channel.id}'),
+                onTap: () => onSelected(channel),
+                child: SizedBox(
+                  height: 44,
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: <Widget>[
+                      Text(
+                        channel.label,
+                        style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                          color: selected == channel
+                              ? Theme.of(context).colorScheme.primary
+                              : Theme.of(context).colorScheme.onSurfaceVariant,
+                          fontWeight: selected == channel
+                              ? FontWeight.w700
+                              : FontWeight.w500,
                         ),
-                        const SizedBox(height: 9),
-                        AnimatedContainer(
-                          duration: const Duration(milliseconds: 180),
-                          width: selected == channel ? 26 : 0,
-                          height: 3,
-                          decoration: BoxDecoration(
-                            color: Theme.of(context).colorScheme.primary,
-                            borderRadius: BorderRadius.circular(3),
-                          ),
+                      ),
+                      const SizedBox(height: 9),
+                      AnimatedContainer(
+                        duration: const Duration(milliseconds: 180),
+                        width: selected == channel ? 26 : 0,
+                        height: 3,
+                        decoration: BoxDecoration(
+                          color: Theme.of(context).colorScheme.primary,
+                          borderRadius: BorderRadius.circular(3),
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
               ),
-            )
-            .toList(),
+            ),
+          if (controller.supportsSeen)
+            Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: FilterChip(
+                label: const Text('隐藏已看'),
+                visualDensity: VisualDensity.compact,
+                selected:
+                    controller.hideSeen && !controller.showingSeenTemporarily,
+                onSelected: controller.setHideSeen,
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -304,6 +313,7 @@ class HomeFeedBody extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final emptyError = controller.error ?? controller.paginationError;
     return DeliberateRefreshIndicator(
       controller: scrollController,
       enabled: !controller.loading,
@@ -327,6 +337,26 @@ class HomeFeedBody extends StatelessWidget {
             SliverToBoxAdapter(
               child: FeedSourceStatusBar(controller: controller),
             ),
+          if (storageKey == null && controller.hiddenSeenItems.isNotEmpty)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '已隐藏 ${controller.hiddenSeenItems.length} 条看过的内容',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: controller.showSeenTemporarily,
+                      child: const Text('暂时显示'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           if (controller.notices.isNotEmpty)
             SliverToBoxAdapter(child: _Notices(messages: controller.notices)),
           if (controller.items.isEmpty && controller.loading)
@@ -334,16 +364,54 @@ class HomeFeedBody extends StatelessWidget {
               hasScrollBody: false,
               child: AppLoadingView(),
             )
-          else if (controller.items.isEmpty && controller.error != null)
+          else if (controller.items.isEmpty && emptyError != null)
             SliverFillRemaining(
               hasScrollBody: false,
               child: AppStateView(
                 icon: Icons.cloud_off_outlined,
                 iconColor: Theme.of(context).colorScheme.error,
                 title: '内容加载失败',
-                message: controller.error!,
+                message: emptyError,
                 actionLabel: '重新加载',
-                onAction: controller.refresh,
+                onAction: controller.error != null
+                    ? controller.refresh
+                    : controller.loadMore,
+              ),
+            )
+          else if (storageKey == null &&
+              controller.items.isEmpty &&
+              controller.hiddenSeenItems.isNotEmpty)
+            SliverFillRemaining(
+              hasScrollBody: false,
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '已经刷完最新内容',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      spacing: 8,
+                      children: [
+                        FilledButton(
+                          onPressed: controller.showSeenTemporarily,
+                          child: const Text('显示已看内容'),
+                        ),
+                        OutlinedButton(
+                          onPressed: controller.loadingMore
+                              ? null
+                              : controller.hasMore
+                              ? controller.loadMore
+                              : controller.manualRefresh,
+                          child: const Text('继续加载'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             )
           else if (controller.items.isEmpty)
@@ -357,8 +425,10 @@ class HomeFeedBody extends StatelessWidget {
                 message: controller.searchQuery.isEmpty
                     ? '换个内容源或频道看看，也可以下拉重新加载。'
                     : '试试更短的关键词，或者切换内容源后再次搜索。',
-                actionLabel: '重新加载',
-                onAction: controller.refresh,
+                actionLabel: controller.hasMore ? '继续加载' : '重新加载',
+                onAction: controller.hasMore
+                    ? controller.loadMore
+                    : controller.refresh,
               ),
             )
           else
@@ -375,7 +445,8 @@ class HomeFeedBody extends StatelessWidget {
                 ),
               ),
             )
-          else if (controller.paginationError != null)
+          else if (controller.items.isNotEmpty &&
+              controller.paginationError != null)
             SliverToBoxAdapter(
               child: _ErrorNotice(
                 message: controller.paginationError!,

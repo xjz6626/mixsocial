@@ -6,6 +6,52 @@ import 'package:mixsocial_mobile/src/xhs_scripts.dart';
 import 'package:mixsocial_mobile/src/xhs_web_source.dart';
 
 void main() {
+  test('commercial signals round-trip independently of forum tags', () {
+    const signals = CommercialSignals(
+      explicitAd: true,
+      sponsored: true,
+      paidContent: true,
+      mcn: true,
+      pinned: true,
+      productCard: true,
+      shoppingTags: ['shop'],
+      outboundHosts: ['u.jd.com'],
+      affiliateMarkers: ['aff_id'],
+      authorInferred: true,
+    );
+    final detail = FeedDetail.fromJson({
+      'ref': {'source': 'tieba', 'id': '1'},
+      'tags': ['单车吧'],
+      'commercialSignals': signals.toJson(),
+      'comments': [
+        {'id': 'c', 'commercialSignals': signals.toJson()},
+      ],
+    });
+    final item = detail.item.copyWith(localSaved: true);
+    final comment = detail.comments.single.copyWith(likes: 5);
+    final restored = FeedDetail.decode(
+      jsonEncode({
+        ...item.toJson(),
+        'comments': [comment.toJson()],
+      }),
+    );
+    expect(restored.item.forumName, '单车');
+    expect(restored.item.commercialSignals!.toJson(), signals.toJson());
+    expect(
+      restored.comments.single.commercialSignals!.toJson(),
+      signals.toJson(),
+    );
+    expect(
+      () => restored.item.commercialSignals!.shoppingTags.add('x'),
+      throwsUnsupportedError,
+    );
+    expect(
+      FeedItem.fromJson({}).toJson(),
+      isNot(contains('commercialSignals')),
+    );
+    expect(FeedComment.fromJson({}, SourceId.tieba).commercialSignals, isNull);
+  });
+
   test('location survives cache round trips and independent copies', () {
     final detail = FeedDetail.fromJson({
       'ref': {'source': 'zhihu', 'id': '1'},

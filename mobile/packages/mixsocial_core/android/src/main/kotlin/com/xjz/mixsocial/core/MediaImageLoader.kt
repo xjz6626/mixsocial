@@ -16,6 +16,7 @@ import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.Semaphore
@@ -155,11 +156,11 @@ internal class MediaImageLoader(
     val cache: ImageDiskCache,
     private val open: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
     private val normalize: (ByteArray, Int) -> ByteArray = ::normalizeImage,
+    private val decoders: ExecutorService = Executors.newFixedThreadPool(2),
 ) {
     private val mediaExecutor = ThreadPoolExecutor(
         4, 4, 0L, TimeUnit.MILLISECONDS, LinkedBlockingQueue(),
     )
-    private val decoders = Executors.newFixedThreadPool(2)
     // Bound encoded buffers waiting for a decoder, even on a burst of disk hits.
     private val decodeSlots = Semaphore(2, true)
     private val locks = Array(256) { Any() }
@@ -179,7 +180,12 @@ internal class MediaImageLoader(
             .coerceIn(256, 4096)
         val request = Request(id, policy, url, maxDimension, reply)
         require(active.putIfAbsent(id, request) == null) { "Duplicate requestId" }
-        mediaExecutor.execute(request)
+        try {
+            mediaExecutor.execute(request)
+        } catch (error: Throwable) {
+            active.remove(id, request)
+            throw error
+        }
     }
 
     fun cancel(id: String) {
@@ -233,19 +239,20 @@ internal class MediaImageLoader(
                 }
                 input.use {
                     decodeSlots.acquire()
-                    val bytes = try {
+                    var handedOff = false
+                    try {
                         checkActive()
                         // Read directly into one exact-sized encoded buffer.
                         val data = ByteArray(it.channel.size().toInt())
                         DataInputStream(it).readFully(data)
-                        data
-                    } catch (error: Exception) {
-                        decodeSlots.release()
-                        throw error
+                        decoders.execute { decode(key, data) }
+                        handedOff = true
+                    } finally {
+                        if (!handedOff) decodeSlots.release()
                     }
-                    decoders.execute { decode(key, bytes) }
                 }
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
+                if (error is ThreadDeath) throw error
                 finish(Result.failure(error))
             }
         }
@@ -263,7 +270,8 @@ internal class MediaImageLoader(
                     }
                 }
                 Result.success(image)
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
+                if (error is ThreadDeath) throw error
                 Result.failure(error)
             } finally {
                 decodeSlots.release()
@@ -369,16 +377,21 @@ internal fun isAnimatedImage(data: ByteArray): Boolean {
 }
 
 internal fun jpegOrientation(data: ByteArray): Int {
-    if (data.size < 4 || data.u8(0) != 255 || data.u8(1) != 0xd8) return 1
+    if (data.size < 4 || data.u8(0) != 0xff || data.u8(1) != 0xd8) return 1
     var pos = 2
-    while (pos <= data.size - 4 && data.u8(pos) == 255) {
-        val marker = data.u8(pos + 1)
-        if (marker == 0xda || marker == 0xd9) return 1
-        val length = data.u8(pos + 2) * 256 + data.u8(pos + 3)
-        val end = pos + 2 + length
+    while (pos < data.size) {
+        if (data.u8(pos) != 0xff) return 1
+        while (pos < data.size && data.u8(pos) == 0xff) pos++
+        if (pos >= data.size) return 1
+        val marker = data.u8(pos++)
+        if (marker == 0x00 || marker == 0xda || marker == 0xd9) return 1
+        if (marker == 0x01 || marker in 0xd0..0xd8) continue
+        if (pos + 2 > data.size) return 1
+        val length = data.u8(pos) * 256 + data.u8(pos + 1)
+        val end = pos + length
         if (length < 2 || end > data.size) return 1
-        if (marker == 0xe1 && length >= 16 && String(data, pos + 4, 6, Charsets.US_ASCII) == "Exif\u0000\u0000") {
-            val start = pos + 10
+        if (marker == 0xe1 && length >= 16 && String(data, pos + 2, 6, Charsets.US_ASCII) == "Exif\u0000\u0000") {
+            val start = pos + 8
             val tiff = ByteBuffer.wrap(data, start, end - start).slice()
             when (tiff.getShort(0).toInt()) {
                 0x4949 -> tiff.order(ByteOrder.LITTLE_ENDIAN)

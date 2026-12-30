@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,7 +47,7 @@ type Config struct {
 }
 
 type Provider struct {
-	client       *http.Client
+	client       providerClient
 	clientID     string
 	forums       []string
 	pageSize     int
@@ -70,6 +71,20 @@ type Provider struct {
 	hotItems     map[string]domain.Item
 	browserMu    sync.Mutex
 	browserLogin *browserLoginSession
+}
+
+// Both platform implementations of Provider.Close release the client here.
+type providerClient struct {
+	*http.Client
+	provider *Provider
+}
+
+func (c providerClient) CloseIdleConnections() {
+	p := c.provider
+	p.sessionMu.Lock()
+	p.invalidateDirectoryLocked()
+	p.sessionMu.Unlock()
+	c.Client.CloseIdleConnections()
 }
 
 func New(config Config) *Provider {
@@ -111,12 +126,13 @@ func New(config Config) *Provider {
 	}
 	p := &Provider{
 		profileURL: config.ProfileURL,
-		client:     client, clientID: fmt.Sprintf("wappc_%d_0", time.Now().UnixMilli()),
-		forums: forums, pageSize: pageSize, recommendURL: config.RecommendURL, frsURL: frsURL, pbURL: pbURL, floorURL: floorURL,
+		clientID:   fmt.Sprintf("wappc_%d_0", time.Now().UnixMilli()),
+		forums:     forums, pageSize: pageSize, recommendURL: config.RecommendURL, frsURL: frsURL, pbURL: pbURL, floorURL: floorURL,
 		searchURL: config.SearchURL,
 		loginURL:  config.LoginURL, followURL: config.FollowURL, hotURL: config.HotURL,
 		browserPath: config.BrowserPath, sessionPath: config.SessionPath, hotItems: make(map[string]domain.Item),
 	}
+	p.client = providerClient{Client: client, provider: p}
 	if p.recommendURL == "" {
 		p.recommendURL = defaultRecommendURL
 	}
@@ -192,8 +208,13 @@ func (p *Provider) Browse(ctx context.Context, channel source.Channel, cursor st
 	}
 	const maxForums = 8
 	pageNumber, offset, moreEarlier := forumBatchCursor(cursor)
-	if offset >= len(forums) {
+	if offset > 0 && offset >= len(forums) {
+		if !moreEarlier {
+			return domain.Page{Notices: notices}, nil
+		}
 		offset = 0
+		pageNumber++
+		moreEarlier = false
 	}
 	end := min(offset+maxForums, len(forums))
 	total := len(forums)
@@ -243,31 +264,16 @@ func (p *Provider) feedForums(ctx context.Context, forums []string, cursor strin
 		batch, cancel = context.WithTimeout(ctx, budget)
 		defer cancel()
 	}
-	type result struct {
-		index int
-		page  domain.Page
-		err   error
-	}
-	completed := make(chan result, len(forums))
-	results := make([]*result, len(forums))
+	completed := make(chan forumResult, len(forums))
+	results := make([]*forumResult, len(forums))
 	for index, forum := range forums {
 		go func() {
 			page, err := p.searchForum(batch, forum, cursor, sortType)
-			completed <- result{index, page, err}
+			completed <- forumResult{index, page, err}
 		}()
 	}
-	// Keep forum order for ties, even when the transport ignores cancellation.
-collect:
-	for range results {
-		select {
-		case r := <-completed:
-			results[r.index] = &r
-		case <-batch.Done():
-			if ctx.Err() != nil {
-				return domain.Page{}, ctx.Err()
-			}
-			break collect
-		}
+	if err := collectForumResults(ctx, batch, completed, results); err != nil {
+		return domain.Page{}, err
 	}
 	var page domain.Page
 	var failures []string
@@ -293,6 +299,36 @@ collect:
 		return page, fmt.Errorf("%s", strings.Join(failures, "; "))
 	}
 	return page, nil
+}
+
+type forumResult struct {
+	index int
+	page  domain.Page
+	err   error
+}
+
+// Keep forum order for ties, even when the transport ignores cancellation.
+func collectForumResults(ctx, batch context.Context, completed <-chan forumResult, results []*forumResult) error {
+	for range results {
+		select {
+		case r := <-completed:
+			results[r.index] = &r
+		case <-batch.Done():
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// A ready deadline can win the select over already completed requests.
+			for {
+				select {
+				case r := <-completed:
+					results[r.index] = &r
+				default:
+					return nil
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (p *Provider) Search(ctx context.Context, query, cursor string) (domain.Page, error) {
@@ -536,15 +572,16 @@ func decodeThread(encoded []byte, fallbackForum string) (domain.Item, error) {
 	if forum == "" {
 		forum = fallbackForum
 	}
+	var signals domain.CommercialSignals
 	contents := allBytes(fields, 142)
-	summary, contentMedia := decodeContents(contents)
-	richSummary, richMedia := decodeContents(allBytes(fields, 112))
+	summary, contentMedia := decodeContentLinks(contents, &signals)
+	richSummary, richMedia := decodeContentLinks(allBytes(fields, 112), &signals)
 	if summary == "" {
 		summary = richSummary
 	}
 	contentMedia = append(contentMedia, richMedia...)
 	if summary == "" {
-		summary, _ = decodeContents(allBytes(fields, 21))
+		summary, _ = decodeContentLinks(allBytes(fields, 21), &signals)
 	}
 	media := appendUniqueMedia(nil, contentMedia...)
 	for _, raw := range allBytes(fields, 22) {
@@ -556,7 +593,7 @@ func decodeThread(encoded []byte, fallbackForum string) (domain.Item, error) {
 		media = appendUniqueMedia(media, decoded)
 	}
 	if originFields, parseErr := parseFields(firstBytes(fields, 141)); parseErr == nil {
-		originSummary, originContentMedia := decodeContents(allBytes(originFields, 14))
+		originSummary, originContentMedia := decodeContentLinks(allBytes(originFields, 14), &signals)
 		if summary == "" {
 			summary = originSummary
 		}
@@ -588,7 +625,8 @@ func decodeThread(encoded []byte, fallbackForum string) (domain.Item, error) {
 			URL: "https://tieba.baidu.com/p/" + strconv.FormatUint(tid, 10),
 		},
 		Title: firstString(fields, 3), Summary: summary, Author: author,
-		PublishedAt: unixTime(timestamp), Media: media, Tags: tags,
+		CommercialSignals: signals.Optional(),
+		PublishedAt:       unixTime(timestamp), Media: media, Tags: tags,
 		Stats: domain.Stats{
 			Comments: int64(firstUint(fields, 4)), Views: int64(firstUint(fields, 5)),
 			Likes: int64(firstUint(fields, 124)), Shares: int64(firstUint(fields, 135)),
@@ -694,9 +732,27 @@ func decodeFloorRepliesResponse(body []byte, floorRef domain.Ref, pageNumber int
 	return page, nil
 }
 
+func mergeStrings(values, additions []string) []string {
+	for _, v := range additions {
+		if !slices.Contains(values, v) {
+			values = append(values, v)
+		}
+	}
+	return values
+}
+
 func applyMainPost(detail *domain.Detail, post domain.Comment, users map[string]domain.Author) {
 	post.Author = resolveAuthor(post.Author, users)
 	detail.Body = post.Body
+	if links := post.CommercialSignals; links != nil {
+		if detail.CommercialSignals == nil {
+			detail.CommercialSignals = links
+		} else {
+			current := detail.CommercialSignals
+			current.OutboundHosts = mergeStrings(current.OutboundHosts, links.OutboundHosts)
+			current.AffiliateMarkers = mergeStrings(current.AffiliateMarkers, links.AffiliateMarkers)
+		}
+	}
 	detail.Media = appendUniqueMedia(detail.Media, post.Media...)
 	if detail.Author.Name == "" {
 		if post.Author.Location == "" {
@@ -768,7 +824,8 @@ func decodePost(encoded []byte, threadRef domain.Ref) (domain.Comment, error) {
 	if err != nil {
 		return domain.Comment{}, err
 	}
-	body, contentMedia := decodeContents(allBytes(fields, 5))
+	var signals domain.CommercialSignals
+	body, contentMedia := decodeContentLinks(allBytes(fields, 5), &signals)
 	media := appendUniqueMedia(nil, contentMedia...)
 	if decoded, ok := decodeVideoInfo(firstBytes(fields, 29)); ok {
 		media = appendUniqueMedia(media, decoded)
@@ -786,8 +843,9 @@ func decodePost(encoded []byte, threadRef domain.Ref) (domain.Comment, error) {
 	}
 	postID := strconv.FormatUint(firstUint(fields, 1), 10)
 	comment := domain.Comment{
-		Ref:    domain.Ref{Source: domain.SourceTieba, ID: strconv.FormatUint(firstUint(fields, 1), 10), ParentID: threadRef.ID, Token: threadRef.Token, URL: threadRef.URL},
-		Author: author, Body: body, PublishedAt: unixTime(firstUint(fields, 4)),
+		Ref:               domain.Ref{Source: domain.SourceTieba, ID: strconv.FormatUint(firstUint(fields, 1), 10), ParentID: threadRef.ID, Token: threadRef.Token, URL: threadRef.URL},
+		CommercialSignals: signals.Optional(),
+		Author:            author, Body: body, PublishedAt: unixTime(firstUint(fields, 4)),
 		Floor: int(firstUint(fields, 3)), ReplyCount: int64(firstUint(fields, 13)), Media: media,
 	}
 	if agreeFields, parseErr := parseFields(firstBytes(fields, 37)); parseErr == nil {
@@ -820,7 +878,8 @@ func decodeSubPost(raw []byte, threadRef domain.Ref, parentPostID string) (domai
 	if err != nil {
 		return domain.Comment{}, err
 	}
-	body, media := decodeContents(allBytes(fields, 2))
+	var signals domain.CommercialSignals
+	body, media := decodeContentLinks(allBytes(fields, 2), &signals)
 	author, _ := decodeAuthor(firstBytes(fields, 7))
 	if author.ID == "0" || author.ID == "" {
 		author.ID = strconv.FormatUint(firstUint(fields, 4), 10)
@@ -831,7 +890,8 @@ func decodeSubPost(raw []byte, threadRef domain.Ref, parentPostID string) (domai
 			Source: domain.SourceTieba, ID: strconv.FormatUint(firstUint(fields, 1), 10),
 			ParentID: parentPostID, Token: threadRef.Token, URL: threadRef.URL,
 		},
-		Author: author, Body: body, PublishedAt: unixTime(firstUint(fields, 3)),
+		CommercialSignals: signals.Optional(),
+		Author:            author, Body: body, PublishedAt: unixTime(firstUint(fields, 3)),
 		Floor: int(firstUint(fields, 6)), Media: media,
 	}
 	if agreeFields, agreeErr := parseFields(firstBytes(fields, 9)); agreeErr == nil {
@@ -921,6 +981,10 @@ func decodeUsers(encoded [][]byte) map[string]domain.Author {
 }
 
 func decodeContents(encoded [][]byte) (string, []domain.Media) {
+	return decodeContentLinks(encoded, nil)
+}
+
+func decodeContentLinks(encoded [][]byte, signals *domain.CommercialSignals) (string, []domain.Media) {
 	var textParts []string
 	var media []domain.Media
 	for _, raw := range encoded {
@@ -936,6 +1000,12 @@ func decodeContents(encoded [][]byte) (string, []domain.Media) {
 				textParts = append(textParts, "#("+label+")")
 			}
 			continue
+		}
+		if signals != nil {
+			signals.AddLinks(firstString(fields, 2))
+			if firstUint(fields, 1) != 5 {
+				signals.AddLinks(firstString(fields, 3))
+			}
 		}
 		if text := strings.TrimSpace(firstString(fields, 2)); text != "" {
 			textParts = append(textParts, text)

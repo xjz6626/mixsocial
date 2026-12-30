@@ -459,6 +459,58 @@ void main() {
       expect(find.byType(SourceNetworkImage), findsNWidgets(2));
       expect(find.text('高清加载失败，点按重试'), findsOneWidget);
       expect(cancelled, isEmpty);
+      final labelRect = tester.getRect(find.text('高清加载失败，点按重试'));
+      final refreshRect = tester.getRect(find.byIcon(Icons.refresh));
+      expect(labelRect.right, lessThanOrEqualTo(refreshRect.left));
     }, variant: android);
+
+    testWidgets(
+      'removes onImageSize stream listener when image decoding fails',
+      (tester) async {
+        final sizes = <Size>[];
+        await tester.pumpWidget(
+          _host(
+            SourceNetworkImage(
+              url: _primary,
+              source: SourceId.xhs,
+              onImageSize: sizes.add,
+            ),
+          ),
+        );
+        pending.values.single.complete(Uint8List.fromList([1, 2, 3, 4]));
+        await tester.pump();
+        final imageFinder = find.byType(Image);
+        expect(imageFinder, findsOneWidget);
+        final completer = tester
+            .widget<Image>(imageFinder)
+            .image
+            .resolve(createLocalImageConfiguration(tester.element(imageFinder)))
+            .completer!;
+        final failed = Completer<void>();
+        late final ImageStreamListener probe;
+        probe = ImageStreamListener(
+          (_, _) {},
+          onError: (_, _) {
+            completer.removeListener(probe);
+            if (!failed.isCompleted) failed.complete();
+          },
+        );
+        completer.addListener(probe);
+        await tester.runAsync(
+          () => failed.future.timeout(const Duration(seconds: 2)),
+        );
+        await tester.pumpAndSettle();
+        expect(sizes, isEmpty);
+        expect(find.byIcon(Icons.refresh), findsOneWidget);
+
+        // Retry unmounts the failed Image widget while SourceNetworkImage stays mounted.
+        await tester.tap(find.byIcon(Icons.refresh));
+        await tester.pump();
+        // Clear ImageCache's own pending listener so only leaked _sizeListener could remain.
+        PaintingBinding.instance.imageCache.clear();
+        expect(completer.hasListeners, isFalse);
+      },
+      variant: android,
+    );
   });
 }

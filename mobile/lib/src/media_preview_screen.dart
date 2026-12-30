@@ -39,13 +39,17 @@ class _MediaPreviewScreenState extends State<MediaPreviewScreen>
         );
       });
   late Matrix4Tween _tween;
-  late final _drag = AnimationController.unbounded(vsync: this);
+  late final _drag = AnimationController.unbounded(vsync: this)
+    ..addListener(() {
+      if (mounted) _syncLock();
+    });
   late final List<ScrollController> _scrolls;
   final _sizes = <int, Size>{};
   final _pointers = <int>{};
   bool _locked = false;
   bool _chrome = true;
   Offset _tap = Offset.zero;
+  int? _dragPointer;
   Offset? _origin;
   VelocityTracker? _velocity;
   late final List<MediaItem> _images;
@@ -152,18 +156,31 @@ class _MediaPreviewScreenState extends State<MediaPreviewScreen>
 
   void _syncLock() {
     final lock =
-        _zoomed || _pointers.length >= 2 || (_locked && _pointers.isNotEmpty);
+        _zoomed ||
+        _pointers.length >= 2 ||
+        _drag.value != 0 ||
+        (_locked && _pointers.isNotEmpty);
     if (_locked != lock) setState(() => _locked = lock);
   }
 
   void _animateZoom(Offset anchor, double scale) {
-    final scene = _transform.toScene(anchor);
-    final target = scale == 1
+    final target = scale <= 1
         ? Matrix4.identity()
-        : (Matrix4.identity()
-            ..translateByDouble(anchor.dx, anchor.dy, 0, 1)
-            ..scaleByDouble(scale, scale, 1, 1)
-            ..translateByDouble(-scene.dx, -scene.dy, 0, 1));
+        : () {
+            final viewport = MediaQuery.sizeOf(context);
+            final scene = _transform.toScene(anchor);
+            final tx = (anchor.dx - scale * scene.dx).clamp(
+              viewport.width * (1 - scale),
+              0.0,
+            );
+            final ty = (anchor.dy - scale * scene.dy).clamp(
+              viewport.height * (1 - scale),
+              0.0,
+            );
+            return Matrix4.identity()
+              ..translateByDouble(tx, ty, 0, 1)
+              ..scaleByDouble(scale, scale, 1, 1);
+          }();
     _tween = Matrix4Tween(begin: _transform.value, end: target);
     _zoom.forward(from: 0);
   }
@@ -175,32 +192,56 @@ class _MediaPreviewScreenState extends State<MediaPreviewScreen>
     if (scroll.hasClients) scroll.jumpTo(0);
   }
 
+  void _abortDrag() {
+    _dragPointer = null;
+    _origin = null;
+    _velocity = null;
+    if (_drag.value != 0) _drag.value = 0;
+    _syncLock();
+  }
+
   void _pointerDown(PointerDownEvent event) {
     _zoom.stop();
     _pointers.add(event.pointer);
+    if (_pointers.length >= 2) {
+      _abortDrag();
+      return;
+    }
     _syncLock();
     final scroll = _scrolls[_index];
-    if (_locked || scroll.hasClients && scroll.offset > 0) {
-      _origin = null;
-      _drag.value = 0;
+    if (_zoomed ||
+        _dragPointer != null ||
+        scroll.hasClients && scroll.offset > 0) {
+      _abortDrag();
       return;
     }
     _drag.stop();
+    _dragPointer = event.pointer;
     _origin = event.position - Offset(0, _drag.value);
     _velocity = VelocityTracker.withKind(event.kind)
       ..addPosition(event.timeStamp, event.position);
   }
 
   void _pointerMove(PointerMoveEvent event) {
+    if (event.pointer != _dragPointer) return;
     final origin = _origin;
-    if (origin == null || _locked) return;
+    if (origin == null || _zoomed || _pointers.length >= 2) return;
+    final scroll = _scrolls[_index];
+    final long = scroll.hasClients;
+    if (long && scroll.offset > 0) {
+      _abortDrag();
+      return;
+    }
     _velocity!.addPosition(event.timeStamp, event.position);
     final delta = event.position - origin;
-    final long = _scrolls[_index].hasClients;
     if (_drag.value == 0) {
+      if (long && delta.dy < 0) {
+        _abortDrag();
+        return;
+      }
       if (delta.distance < kTouchSlop) return;
-      if (delta.dx.abs() >= delta.dy.abs() || long && delta.dy < 0) {
-        _origin = null;
+      if (delta.dx.abs() >= delta.dy.abs()) {
+        _abortDrag();
         return;
       }
     }
@@ -209,10 +250,18 @@ class _MediaPreviewScreenState extends State<MediaPreviewScreen>
 
   void _pointerEnd(PointerEvent event) {
     _pointers.remove(event.pointer);
-    _syncLock();
-    if (_origin == null || _drag.value == 0) return;
+    if (event.pointer != _dragPointer) {
+      _syncLock();
+      return;
+    }
+    final origin = _origin;
+    final velocity = _velocity;
+    _dragPointer = null;
     _origin = null;
-    final speed = _velocity!.getVelocity().pixelsPerSecond.dy;
+    _velocity = null;
+    _syncLock();
+    if (origin == null || _drag.value == 0) return;
+    final speed = velocity!.getVelocity().pixelsPerSecond.dy;
     final height = MediaQuery.sizeOf(context).height;
     if (event is PointerUpEvent &&
         (_drag.value.abs() > height * .22 || speed * _drag.value.sign > 900) &&
@@ -283,9 +332,7 @@ class _MediaPreviewScreenState extends State<MediaPreviewScreen>
         onDoubleTapDown: (details) => _tap = details.localPosition,
         onDoubleTap: () => _animateZoom(_tap, _zoomed ? 1 : 2.75),
         child: InteractiveViewer(
-          key: index == _index
-              ? const Key('media-preview-interactive-viewer')
-              : ValueKey('media-preview-$index'),
+          key: ValueKey<String>('media-preview-$index'),
           transformationController: _transforms[index],
           constrained: false,
           minScale: 1,

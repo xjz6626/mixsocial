@@ -2,7 +2,10 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mixsocial_mobile/src/app_controller.dart';
+import 'package:mixsocial_mobile/src/feed_admission.dart';
 import 'package:mixsocial_mobile/src/feed_session_cache.dart';
+import 'package:mixsocial_mobile/src/reading_state_store.dart';
+import 'package:mixsocial_mobile/src/seen_store.dart';
 import 'package:mixsocial_mobile/src/filter_preferences.dart';
 import 'package:mixsocial_mobile/src/local_settings.dart';
 import 'package:mixsocial_mobile/src/models.dart';
@@ -197,6 +200,97 @@ void main() {
         InMemorySharedPreferencesAsync.empty();
     settings = LocalSettings(SharedPreferencesAsync());
   });
+
+  test(
+    'seen preference persists, off tracks opens and searches remain unfiltered',
+    () async {
+      final controller = MixsocialController(
+        xhs: _StubXhs(),
+        tieba: _StubTieba(),
+        settings: settings,
+      );
+      addTearDown(controller.dispose);
+      await controller.recordHistory(_note);
+      await controller.refresh();
+      expect(controller.items, hasLength(2));
+      await controller.setHideSeen(true);
+      expect(controller.items.single.key, _thread.key);
+      expect(
+        await SharedPreferencesAsync().getString('feed.seenMode'),
+        'hideSeen',
+      );
+      final restored = FeedAdmission(
+        FilterPreferences(settings),
+        controller.seenStore,
+      );
+      await restored.reload();
+      expect(restored.mode, SeenFeedMode.hideSeen);
+      controller.enterSearch();
+      await controller.search('dart');
+      expect(controller.items, hasLength(2));
+      await controller.restoreFeed();
+      expect(controller.hiddenSeenItems.single.key, _note.key);
+      await controller.accountChanged(SourceId.xhs);
+      await controller.manualRefresh();
+      expect(controller.items, hasLength(2));
+    },
+  );
+
+  test(
+    'library completion changes and explicit unread update admission',
+    () async {
+      final controller = MixsocialController(
+        xhs: _StubXhs(),
+        tieba: _StubTieba(),
+        settings: settings,
+      );
+      addTearDown(controller.dispose);
+      await controller.recordHistory(_note);
+      await controller.historyItems();
+      final reading = ReadingStateStore();
+      await reading.setCompleted(_note.key, true);
+      await controller.historyItems();
+      await controller.setHideSeen(true);
+      await controller.refresh();
+      expect(controller.hiddenSeenItems.single.key, _note.key);
+      await reading.setCompleted(_note.key, false);
+      await controller.historyItems();
+      expect(controller.items, hasLength(2));
+      expect(controller.seenStore.isSeen(_note), isFalse);
+    },
+  );
+
+  test(
+    'admission caps hidden buffer, demotes hits and detects cross-source peers',
+    () async {
+      final store = SeenStore.memory();
+      final admission = FeedAdmission(FilterPreferences(settings), store);
+      await admission.setMode(SeenFeedMode.hideSeen);
+      const title = '一篇关于城市轨道交通规划的报道';
+      final peers = [
+        _thread.copyWith(title: title),
+        _note.copyWith(title: title),
+      ];
+      expect(admission.apply(peers, enabled: true), hasLength(1));
+      final many = List.generate(
+        220,
+        (i) => FeedItem(
+          ref: ContentRef(source: SourceId.tieba, id: '$i'),
+          title: '$i',
+          author: _author,
+          stats: const ItemStats(),
+        ),
+      );
+      many.forEach(store.recordExposure);
+      expect(admission.apply(many, enabled: true), isEmpty);
+      expect(admission.hiddenSeenItems, hasLength(FeedAdmission.hiddenLimit));
+      await admission.setMode(SeenFeedMode.demoteSeen);
+      expect(
+        admission.apply([many.first, _note], enabled: true).first.key,
+        _note.key,
+      );
+    },
+  );
 
   group('FeedSessionCache', () {
     late FeedSessionCache cache;
@@ -608,25 +702,28 @@ void main() {
       expect((await delayed.historyItems()).single.key, _thread.key);
     });
 
-    test('clearHistory clears readKeys and recordHistory bounds to 100', () async {
-      await filters.setUnreadFirst(true);
-      for (var i = 0; i < 105; i++) {
-        await filters.recordHistory(
-          FeedItem(
-            ref: ContentRef(source: SourceId.xhs, id: 'n$i'),
-            title: 'Note $i',
-            author: _note.author,
-            stats: const ItemStats(),
-          ),
-        );
-      }
-      expect(filters.readKeys, hasLength(100));
-      expect(filters.readKeys, isNot(contains('xhs:n0')));
-      expect(filters.readKeys, contains('xhs:n104'));
-      await filters.clearHistory();
-      expect(filters.readKeys, isEmpty);
-      expect(await settings.historyItems(), isEmpty);
-    });
+    test(
+      'clearHistory clears readKeys and recordHistory bounds to 100',
+      () async {
+        await filters.setUnreadFirst(true);
+        for (var i = 0; i < 105; i++) {
+          await filters.recordHistory(
+            FeedItem(
+              ref: ContentRef(source: SourceId.xhs, id: 'n$i'),
+              title: 'Note $i',
+              author: _note.author,
+              stats: const ItemStats(),
+            ),
+          );
+        }
+        expect(filters.readKeys, hasLength(100));
+        expect(filters.readKeys, isNot(contains('xhs:n0')));
+        expect(filters.readKeys, contains('xhs:n104'));
+        await filters.clearHistory();
+        expect(filters.readKeys, isEmpty);
+        expect(await settings.historyItems(), isEmpty);
+      },
+    );
   });
 
   group('FeedSession & LocalSettings & MixsocialController regression', () {
@@ -735,7 +832,10 @@ void main() {
         await Future.wait([clearing, following, merging]);
         final profiles = await serialized.followingProfiles();
         expect(profiles, isNot(contains(_other.key)));
-        expect(profiles, containsAll([_profile.key, zhihuAuthor.key, 'tieba:88']));
+        expect(
+          profiles,
+          containsAll([_profile.key, zhihuAuthor.key, 'tieba:88']),
+        );
         final confirmed = await serialized.confirmedFollowing();
         expect(confirmed, isNot(contains(_other.key)));
         expect(confirmed[zhihuAuthor.key], isTrue);
@@ -787,6 +887,60 @@ void main() {
         delayed.readLaterGate.complete();
         await Future.wait([hideVideos, density, readLater]);
         expect(xhs.browseCalls, 0);
+      },
+    );
+
+    test(
+      'setCompleted, markCompleted and markUnread keep completion state and SeenStore synchronized',
+      () async {
+        final controller = MixsocialController(
+          xhs: _StubXhs(),
+          tieba: _StubTieba(),
+          settings: settings,
+        );
+        addTearDown(controller.dispose);
+        var notifications = 0;
+        controller.addListener(() => notifications++);
+
+        await controller.recordHistory(_note);
+        await controller.setCompleted(_note, true);
+        expect(controller.seenStore.isSeen(_note), isTrue);
+        expect((await ReadingStateStore().all())[_note.key]?.completed, isTrue);
+        expect(notifications, 1);
+
+        await controller.setHideSeen(true);
+        await controller.refresh();
+        expect(controller.hiddenSeenItems.single.key, _note.key);
+
+        await controller.setCompleted(_note, false);
+        expect(controller.seenStore.isSeen(_note), isFalse);
+        expect(
+          (await ReadingStateStore().all())[_note.key]?.completed,
+          isFalse,
+        );
+        expect(controller.items.map((item) => item.key), contains(_note.key));
+
+        // Direct markCompleted syncs _completion so an external unread change
+        // observed by historyItems() triggers markUnread.
+        controller.markCompleted(_note);
+        expect(controller.seenStore.isSeen(_note), isTrue);
+        await ReadingStateStore().setCompleted(_note.key, false);
+        await controller.historyItems();
+        expect(controller.seenStore.isSeen(_note), isFalse);
+
+        // Guard setCompleted across account switch.
+        final platform = _GatedPrefsPlatform();
+        SharedPreferencesAsyncPlatform.instance = platform;
+        final other = MixsocialController(
+          xhs: _StubXhs(),
+          tieba: _StubTieba(),
+          settings: LocalSettings(SharedPreferencesAsync()),
+        );
+        addTearDown(other.dispose);
+        final pending = other.setCompleted(_note, true);
+        await other.accountChanged(SourceId.xhs);
+        await pending;
+        expect(other.seenStore.isSeen(_note), isFalse);
       },
     );
   });

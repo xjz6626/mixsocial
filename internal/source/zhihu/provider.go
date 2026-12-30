@@ -72,41 +72,39 @@ func (p *Provider) Feed(ctx context.Context, cursor string) (domain.Page, error)
 func (p *Provider) Browse(ctx context.Context, channel source.Channel, cursor string) (domain.Page, error) {
 	switch channel {
 	case source.ChannelRecommend:
-		return p.feedPage(ctx, cursor, p.api.endpoints.APIV3+"/feed/topstory/recommend", url.Values{
+		return p.feedPage(ctx, cursor, p.api.endpoints.APIV3, "/feed/topstory/recommend", url.Values{
 			"page_number": {"1"}, "limit": {strconv.Itoa(p.pageSize)}, "action": {"down"},
 		})
 	case source.ChannelFollowing:
-		return p.feedPage(ctx, cursor, p.api.endpoints.APIV3+"/moments", url.Values{
+		return p.feedPage(ctx, cursor, p.api.endpoints.APIV3, "/moments", url.Values{
 			"limit": {strconv.Itoa(p.pageSize)},
 		})
 	case source.ChannelHot:
-		target := p.api.endpoints.APIV4 + "/creators/rank/hot"
-		params := url.Values{"domain": {"0"}, "limit": {strconv.Itoa(p.pageSize)}}
-		if cursor != "" {
-			var ok bool
-			target, ok = p.resolvePagingURL(cursor, p.api.endpoints.APIV4)
-			if !ok {
-				return domain.Page{}, fmt.Errorf("知乎热榜分页游标无效")
-			}
-			params = nil
-		}
-		response, err := p.api.getJSON(ctx, target, params)
-		if err != nil {
-			return domain.Page{}, err
-		}
-		return pageFromValue(response, "", 0), nil
+		return p.feedPage(ctx, cursor, p.api.endpoints.APIV4, "/creators/rank/hot", url.Values{
+			"domain": {"0"}, "limit": {strconv.Itoa(p.pageSize)},
+		})
 	default:
 		return domain.Page{}, fmt.Errorf("知乎不支持%s频道", channel.Label())
 	}
 }
 
-func (p *Provider) feedPage(ctx context.Context, cursor, initialURL string, params url.Values) (domain.Page, error) {
-	target := initialURL
-	if cursor != "" {
+func (p *Provider) feedPage(ctx context.Context, cursor, apiBase, path string, params url.Values) (domain.Page, error) {
+	target := apiBase + path
+	offset := 0
+	if n, err := strconv.Atoi(cursor); err == nil && n > 0 {
+		offset = n
+		params.Set("offset", cursor)
+	} else if cursor != "" {
 		var ok bool
-		target, ok = p.resolvePagingURL(cursor, p.api.endpoints.APIV3)
+		target, ok = p.resolvePagingURL(cursor, apiBase)
 		if !ok {
 			return domain.Page{}, fmt.Errorf("知乎分页游标无效")
+		}
+		// Relative and absolute next links may themselves be the last URL
+		// the server supplies before falling back to raw offsets.
+		parsed, _ := url.Parse(target) // validated by resolvePagingURL
+		if n, err := strconv.Atoi(parsed.Query().Get("offset")); err == nil && n > 0 {
+			offset = n
 		}
 		params = nil
 	}
@@ -114,7 +112,7 @@ func (p *Provider) feedPage(ctx context.Context, cursor, initialURL string, para
 	if err != nil {
 		return domain.Page{}, err
 	}
-	return pageFromValue(response, cursor, 0), nil
+	return pageFromValue(response, cursor, offset), nil
 }
 
 func (p *Provider) safePagingURL(target string) bool {

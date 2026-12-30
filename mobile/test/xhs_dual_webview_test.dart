@@ -213,6 +213,48 @@ void main() {
     expect(detail.scrolls, 0);
   });
 
+  test(
+    'list emits new IDs across equal-size replacement, shrink, reorder and navigation',
+    () async {
+      var ids = ['a', 'b'];
+      web.result = (script) => script == xhsFeedScript
+          ? jsonEncode({
+              'hasMore': true,
+              'items': [
+                for (final id in ids)
+                  {
+                    'ref': {'source': 'xhs', 'id': id},
+                  },
+              ],
+            })
+          : true;
+      final first = await source.browse(FeedChannel.recommend);
+      ids = ['b', 'c'];
+      final second = await source.browse(
+        FeedChannel.recommend,
+        cursor: first.nextCursor,
+      );
+      expect(second.items.single.ref.id, 'c');
+      ids = ['d'];
+      final third = await source.browse(
+        FeedChannel.recommend,
+        cursor: second.nextCursor,
+      );
+      expect(third.items.single.ref.id, 'd');
+      ids = ['c', 'a', 'e', 'e', 'd'];
+      final fourth = await source.browse(
+        FeedChannel.recommend,
+        cursor: third.nextCursor,
+      );
+      expect(fourth.items.single.ref.id, 'e');
+      expect(list.scrolls, 0);
+      ids = ['a', 'b'];
+      final fresh = await source.browse(FeedChannel.recommend);
+      expect(fresh.items, hasLength(2));
+      expect(fresh.nextCursor, isNot(first.nextCursor));
+    },
+  );
+
   testWidgets('content navigation leaves a pending filtered search intact', (
     tester,
   ) async {
@@ -389,6 +431,136 @@ void main() {
       expect(await SharedPreferencesAsync().getBool(marker), isNull);
       await source.browse(FeedChannel.recommend, cursor: '1');
       expect(list.requests, hasLength(2));
+    },
+  );
+
+  testWidgets(
+    'non-numeric cursor like more scrolls without throwing FormatException',
+    (tester) async {
+      web.result = (script) {
+        if (script == xhsFeedScript) {
+          return jsonEncode({
+            'hasMore': true,
+            'items': [
+              for (var i = 0; i <= list.scrolls; i++)
+                {
+                  'ref': {'source': 'xhs', 'id': 'n$i'},
+                },
+            ],
+          });
+        }
+        return true;
+      };
+      final first = await source.browse(FeedChannel.recommend);
+      expect(first.items.single.ref.id, 'n0');
+      final next = source.browse(FeedChannel.recommend, cursor: 'more');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      final page = await next;
+      expect(page.items.single.ref.id, 'n1');
+      expect(list.scrolls, 1);
+    },
+  );
+
+  testWidgets(
+    'restored search session scrolls past page 1 instead of fast-returning stale generation',
+    (tester) async {
+      final searchScript = xhsFeedScript.replaceAll(
+        'state.feed',
+        'state.search',
+      );
+      var searchScrolls = 0;
+      web.result = (script) {
+        if (script == searchScript) {
+          final scrolled = list.scrolls > searchScrolls;
+          return jsonEncode({
+            'hasMore': true,
+            'items': [
+              {
+                'ref': {'source': 'xhs', 'id': 's1'},
+              },
+              {
+                'ref': {'source': 'xhs', 'id': 's2'},
+              },
+              if (scrolled)
+                {
+                  'ref': {'source': 'xhs', 'id': 's3'},
+                },
+            ],
+          });
+        }
+        if (script == xhsFeedScript) {
+          return '{"items":[{"ref":{"source":"xhs","id":"home"}}]}';
+        }
+        return true;
+      };
+
+      final first = await source.search('cats');
+      expect(first.items.map((item) => item.ref.id), ['s1', 's2']);
+      expect(first.hasMore, isTrue);
+
+      await source.browse(FeedChannel.recommend);
+      searchScrolls = list.scrolls;
+
+      final restoredNext = source.search('cats', cursor: first.nextCursor);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      final page = await restoredNext;
+      expect(list.scrolls, searchScrolls + 1);
+      expect(page.items.map((item) => item.ref.id), contains('s3'));
+    },
+  );
+
+  testWidgets(
+    'initialComments stops polling immediately on reachedEnd or commentsSettled',
+    (tester) async {
+      var reads = 0;
+      web.result = (script) {
+        expectSync(script, xhsDetailScript('note', ''));
+        reads++;
+        return jsonEncode({
+          'ref': {'source': 'xhs', 'id': 'note'},
+          'body': '正文',
+          'stats': {'comments': 3},
+          'comments': const [],
+          'hasMore': true,
+          if (reads >= 3) 'reachedEnd': true,
+        });
+      };
+
+      final first = await source.detail(note);
+      expect(first.commentsPending, isTrue);
+      expect(first.nextCursor, 'initial-comments');
+
+      final pending = source.detailPage(note, cursor: first.nextCursor);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      final settled = await pending;
+      expect(settled.comments, isEmpty);
+      expect(settled.hasMore, isFalse);
+      expect(settled.commentsPending, isFalse);
+      expect(reads, 3);
+
+      // Direct commentsSettled payload settles immediately without commentsPending.
+      const otherNote = ContentRef(source: SourceId.xhs, id: 'note2');
+      reads = 0;
+      web.result = (script) {
+        expectSync(script, xhsDetailScript('note2', ''));
+        reads++;
+        return jsonEncode({
+          'ref': {'source': 'xhs', 'id': 'note2'},
+          'body': '无可见评论',
+          'stats': {'comments': 5},
+          'comments': const [],
+          'hasMore': true,
+          'commentsSettled': true,
+        });
+      };
+      final direct = await source.detail(otherNote);
+      expect(direct.comments, isEmpty);
+      expect(direct.hasMore, isFalse);
+      expect(direct.commentsPending, isFalse);
+      expect(reads, 1);
     },
   );
 }

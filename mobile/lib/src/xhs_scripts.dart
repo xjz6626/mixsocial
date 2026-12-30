@@ -35,15 +35,88 @@ const String xhsLoginStatusScript = r'''(() => {
   return !!document.querySelector('.main-container .user .link-wrapper .channel');
 })()''';
 
+const _commercialHelpers = r'''
+  const activeFlag = (v) => v === true || v === 1 || v === '1' || v === 'true';
+  const present = (value, depth = 0) => {
+    const v = unwrap(value);
+    if (typeof v === 'string') return !!v.trim() && !/^(0|false)$/i.test(v.trim());
+    if (!v || typeof v !== 'object') return !!v;
+    return depth < 8 && Object.values(v).some((child) => present(child, depth + 1));
+  };
+  const adWrapper = (v) => activeFlag(field(v, 'isAd')) || activeFlag(field(v, 'is_ad'))
+    || present(field(v, 'adInfo')) || present(field(v, 'ad_info')) || field(v, 'type') === 'ad';
+  const retainNote = (feed) => {
+    const card = field(feed, 'noteCard', 'note_card');
+    const kind = field(feed, 'modelType', 'model_type') || field(card, 'modelType', 'model_type');
+    return feed && (!kind || kind === 'note') && !adWrapper(feed) && !adWrapper(card);
+  };
+  const commercial = (entries, inferred = false) => {
+    const result = {};
+    const hosts = new Set(), tags = new Set(), markers = new Set();
+    if (inferred) result.authorInferred = true;
+    for (const entry of entries.map(unwrap)) {
+      if (!entry) continue;
+      const values = (...keys) => keys.flatMap((key) => {
+        const snake = key.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase());
+        return [unwrap(entry[key]), ...(snake === key ? [] : [unwrap(entry[snake])])];
+      }).flat().map(unwrap).filter((value) => present(value));
+      if (adWrapper(entry)) result.explicitAd = true;
+      if (values('sponsored','isSponsored','brandPartner','brandPartnership','brandCooperation',
+          'brandCooperate','brandPartnerInfo','brandPartnershipInfo','brandCooperationInfo',
+          'isBrandPartner','isBrandPartnership','isBrandCooperation','sponsorInfo','sponsoredInfo',
+          'isSponsoredNote','paidPartnership').length) result.sponsored = true;
+      const products = values('product','productCard','productInfo','products','productList',
+          'goods','goodsList','goodsInfo','goodsCard','shoppingCard','hasGoods','hasProduct','productId','goodsId');
+      if (products.length) result.productCard = true;
+      if (values('isTop','pinned','isPinned','isPin','isStick','isTopComment','top').some(activeFlag)) result.pinned = true;
+      for (const tag of values('shoppingTags','shoppingTag','shoppingTagList','goodsTags','productTags')) {
+        const label = typeof tag === 'string' ? tag : field(tag, 'name', 'title', 'type');
+        if (label) tags.add(String(label));
+        else if (tag) tags.add('shopping');
+      }
+      for (const tag of values('tagList','tags','showTags')) {
+        const label = typeof tag === 'string' ? tag : field(tag, 'name', 'type', 'title');
+        if (/^(shopping|goods|product|商品|购物)$/i.test(label)) tags.add(label);
+        if (/^(置顶|top|pinned)$/i.test(label)) result.pinned = true;
+        if (['sponsored', 'brand_partner'].includes(field(tag, 'type'))) result.sponsored = true;
+      }
+      const links = values('content','desc','link','links','linkInfo','url','jumpUrl','targetUrl','shareUrl','linkList','goodsLink','productLink');
+      for (const link of [...links,...products]) {
+        const text = typeof link === 'string' ? link
+          : field(link, 'url', 'link', 'jumpUrl', 'jump_url', 'targetUrl', 'target_url') || '';
+        for (const m of String(text).matchAll(/(?:https?:)?\/\/([a-z0-9.-]+)(?:[/?][^\s<>"'，。]*)?/ig)) {
+          hosts.add(m[1].toLowerCase());
+          for (const marker of m[0].matchAll(/[?&](aff_id|affiliate_id|union_id|tk_cps_ut|ali_trackid|cps_id)=/ig)) {
+            markers.add(marker[1].toLowerCase());
+          }
+        }
+      }
+    }
+    if (hosts.size) result.outboundHosts = [...hosts];
+    if (tags.size) result.shoppingTags = [...tags];
+    if (markers.size) result.affiliateMarkers = [...markers];
+    return Object.keys(result).length ? result : undefined;
+  };
+''';
+
+const _commentCommercialHelpers = r'''
+  const originals = new Map();
+  const remember = (comment) => {
+    if (commentId(comment)) originals.set(commentId(comment), comment);
+    subComments(comment).forEach(remember);
+  };
+  list(commentState(detail)).forEach(remember);
+  const commentSignals = (comment) => {
+    const original = originals.get(commentId(comment));
+    return commercial(original && original !== comment ? [original, comment] : [comment]);
+  };
+''';
+
 const String xhsFeedScript =
-    '(() => {$xhsAvatarHelpers'
+    '(() => {$xhsCommentStateHelpers$xhsAvatarHelpers$_commercialHelpers'
     r'''
-  const unwrap = (value) => value && value.value !== undefined
-      ? value.value
-      : value && value._value !== undefined ? value._value
-      : value && value._rawValue !== undefined ? value._rawValue : value;
-  const state = window.__INITIAL_STATE__;
-  const feeds = unwrap(state && state.feed && state.feed.feeds);
+  const state = field(window.__INITIAL_STATE__, 'feed');
+  const feeds = field(state, 'feeds');
   if (!Array.isArray(feeds)) return '';
   const count = (value) => {
     if (typeof value === 'number') return Math.trunc(value);
@@ -68,11 +141,14 @@ const String xhsFeedScript =
   const highImage = (image) => highImages(image)[0] || '';
   const previewImage = (image) => first(image?.urlPre, image?.url_pre, sceneImage(image, /prv|preview/i),
     image?.urlDefault, image?.url_default, image?.url, ...imageEntries(image).map((entry) => entry.url));
-  const items = feeds.filter((feed) => feed && (!feed.modelType || feed.modelType === 'note')).map((feed) => {
-    const card = feed.noteCard || {};
-    const user = card.user || {};
-    const cover = card.cover || {};
-    const info = card.interactInfo || {};
+  const items = feeds.map(unwrap).filter(retainNote).map((feed) => {
+    const card = field(feed, 'noteCard', 'note_card') || {};
+    const user = field(card, 'user') || {};
+    const authorId = field(user, 'userId', 'user_id');
+    const cover = field(card, 'cover') || {};
+    const info = field(card, 'interactInfo', 'interact_info') || {};
+    const id = unwrap(feed.id);
+    const isVideo = unwrap(card.type) === 'video';
     const coverUrl = highImage(cover);
     const coverPreviewUrl = previewImage(cover);
     const streamGroups = card.video?.media?.stream || {};
@@ -82,12 +158,12 @@ const String xhsFeedScript =
       || streams.find((value) => value);
     const videoUrl = stream ? first(stream.masterUrl, stream.url,
       ...(Array.isArray(stream.backupUrls) ? stream.backupUrls : [])) : '';
-    const profileUrl = user.userId
-      ? `https://www.xiaohongshu.com/user/profile/${encodeURIComponent(user.userId)}?xsec_token=${encodeURIComponent(feed.xsecToken || '')}&xsec_source=pc_note`
+    const profileUrl = authorId
+      ? `https://www.xiaohongshu.com/user/profile/${encodeURIComponent(authorId)}?xsec_token=${encodeURIComponent(field(feed, 'xsecToken', 'xsec_token') || '')}&xsec_source=pc_note`
       : '';
     const media = coverUrl ? [{
-      kind: card.type === 'video' ? 'video' : 'image',
-      url: card.type === 'video' ? videoUrl : coverUrl,
+      kind: isVideo ? 'video' : 'image',
+      url: isVideo ? videoUrl : coverUrl,
       previewUrl: coverPreviewUrl || coverUrl, imageUrls: highImages(cover),
       width: cover.width || 0,
       height: cover.height || 0,
@@ -95,13 +171,14 @@ const String xhsFeedScript =
     }] : [];
     return {
       ref: {
-        source: 'xhs', id: feed.id || '', token: feed.xsecToken || '',
-        url: feed.id ? `https://www.xiaohongshu.com/explore/${encodeURIComponent(feed.id)}?xsec_token=${encodeURIComponent(feed.xsecToken || '')}&xsec_source=pc_feed` : '',
+        source: 'xhs', id: id || '', token: field(feed, 'xsecToken', 'xsec_token') || '',
+        url: id ? `https://www.xiaohongshu.com/explore/${encodeURIComponent(id)}?xsec_token=${encodeURIComponent(field(feed, 'xsecToken', 'xsec_token') || '')}&xsec_source=pc_feed` : '',
       },
-      title: card.displayTitle || '', summary: card.desc || '',
+      commercialSignals: commercial([feed, card]),
+      title: field(card, 'displayTitle', 'display_title') || '', summary: unwrap(card.desc) || '',
       author: {
-        ref: {source: 'xhs', id: user.userId || '', token: feed.xsecToken || '', url: profileUrl},
-        id: user.userId || '', name: user.nickname || user.nickName || '未知用户', ...avatarFields(user),
+        ref: {source: 'xhs', id: authorId || '', token: field(feed, 'xsecToken', 'xsec_token') || '', url: profileUrl},
+        id: authorId || '', name: field(user, 'nickname', 'nickName') || '未知用户', ...avatarFields(user),
       },
       stats: {
         likes: count(info.likedCount), comments: count(info.commentCount),
@@ -110,9 +187,9 @@ const String xhsFeedScript =
       media, liked: info.liked === true, favorited: info.collected === true,
     };
   }).filter((item) => item.ref.id);
-  const more = unwrap(state.feed?.hasMore ?? state.feed?.has_more);
+  const more = field(state, 'hasMore', 'has_more');
   const ended = !!document.querySelector('.feeds-container .end-container');
-  return JSON.stringify({items, hasMore: !ended && more !== false && items.length > 0});
+  return JSON.stringify({items, hasMore: !ended && more !== false && feeds.length > 0});
 })()''';
 
 const String xhsLoadMoreFeedScript = r'''(() => {
@@ -155,6 +232,7 @@ String xhsDetailScript(String feedId, String xsecToken) =>
     '''(() => {
   $xhsCommentStateHelpers
   $xhsAvatarHelpers
+  $_commercialHelpers
   const detail = noteDetail(${jsonEncode(feedId)});
   const note = field(detail, 'note');
   if (!note) return '';
@@ -165,6 +243,7 @@ String xhsDetailScript(String feedId, String xsecToken) =>
     return Number.isFinite(number) ? Math.trunc(number * unit) : 0;
   };
   const user = field(note, 'user') || {};
+  const authorId = field(user, 'userId', 'user_id');
   const info = field(note, 'interactInfo', 'interact_info') || {};
   const token = field(note, 'xsecToken', 'xsec_token') || ${jsonEncode(xsecToken)};
   const first = (...values) => values.find((value) => typeof value === 'string' && value.length) || '';
@@ -202,6 +281,7 @@ String xhsDetailScript(String feedId, String xsecToken) =>
     width: stream.width || 0, height: stream.height || 0,
     durationMilliseconds: stream.duration || (note.video?.capa?.duration || 0) * 1000,
   }];
+  $_commentCommercialHelpers
   const commentLocation = commentLocations(detail);
   const mapComment = (comment, parentId) => {
     const root = commentRoot(commentId(comment));
@@ -226,6 +306,7 @@ String xhsDetailScript(String feedId, String xsecToken) =>
         id: userId, name: commentUser.nickname || commentUser.nickName || '未知用户',
         ...avatarFields(commentUser),
       },
+      commercialSignals: commentSignals(comment),
       location: commentLocation(comment),
       body: field(comment, 'content') || '', likes: count(field(comment, 'likeCount', 'like_count')),
       liked: typeof field(comment, 'liked', 'isLiked', 'is_liked') === 'boolean'
@@ -242,34 +323,45 @@ String xhsDetailScript(String feedId, String xsecToken) =>
     };
   };
   const state = commentState(detail);
-  const comments = rootComments(detail).map((comment) => mapComment(comment, note.noteId || ${jsonEncode(feedId)}));
-  const reachedEnd = !!document.querySelector('.comments-container .end-container, .note-scroller .end-container');
+  const noteId = field(note, 'noteId', 'note_id') || ${jsonEncode(feedId)};
+  const comments = rootComments(detail).map((comment) => mapComment(comment, noteId));
+  const total = field(info, 'commentCount', 'comment_count');
+  const more = field(state, 'hasMore', 'has_more');
+  const ended = !!document.querySelector('.comments-container .end-container, .note-scroller .end-container');
+  const section = document.querySelector('.comments-container');
+  const empty = !comments.length && /暂无评论|没有更多评论/.test(section?.textContent || '');
+  const loading = field(state, 'loading', 'isLoading', 'is_loading');
+  const zero = (value) => value === 0 || value === '0';
+  // A positive SSR count and hasMore=false can precede the first page.
+  const settledEmpty = !comments.length && (ended || empty || (loading !== true && more !== true
+    && (zero(total) || zero(field(state, 'total', 'count')) || (loading === false && more === false))));
+  const commentCount = settledEmpty ? 0 : count(total);
   return JSON.stringify({
     ref: {
-      source: 'xhs', id: note.noteId || ${jsonEncode(feedId)}, token,
-      url: 'https://www.xiaohongshu.com/explore/' + encodeURIComponent(note.noteId || ${jsonEncode(feedId)})
+      source: 'xhs', id: noteId, token,
+      url: 'https://www.xiaohongshu.com/explore/' + encodeURIComponent(noteId)
         + '?xsec_token=' + encodeURIComponent(token) + '&xsec_source=pc_feed',
     },
+    commercialSignals: commercial([detail, note]),
     location: ipLocation(note),
-    title: note.title || '', summary: note.desc || '', body: note.desc || '',
+    title: unwrap(note.title) || '', summary: unwrap(note.desc) || '', body: unwrap(note.desc) || '',
     author: {
       ref: {
-        source: 'xhs', id: user.userId || '', token,
-        url: user.userId ? 'https://www.xiaohongshu.com/user/profile/' + encodeURIComponent(user.userId)
+        source: 'xhs', id: authorId || '', token,
+        url: authorId ? 'https://www.xiaohongshu.com/user/profile/' + encodeURIComponent(authorId)
           + '?xsec_token=' + encodeURIComponent(token) + '&xsec_source=pc_note' : '',
       },
-      id: user.userId || '', name: user.nickname || user.nickName || '未知用户', ...avatarFields(user),
+      id: authorId || '', name: field(user, 'nickname', 'nickName') || '未知用户', ...avatarFields(user),
     },
     publishedAt: note.time ? new Date(note.time > 1000000000000 ? note.time : note.time * 1000).toISOString() : null,
     stats: {
-      likes: count(info.likedCount), comments: count(field(info, 'commentCount', 'comment_count')),
+      likes: count(info.likedCount), comments: commentCount,
       favorites: count(info.collectedCount), shares: count(info.sharedCount),
     },
     media, comments, liked: info.liked === true, favorited: info.collected === true,
     nextCursor: field(state, 'cursor') || String(comments.length),
-    hasMore: reachedEnd ? false : field(state, 'hasMore', 'has_more') !== undefined
-      ? !!field(state, 'hasMore', 'has_more')
-      : !reachedEnd && count(field(info, 'commentCount', 'comment_count')) > comments.length,
+    commentsSettled: comments.length > 0 || settledEmpty,
+    hasMore: !ended && !settledEmpty && (more !== undefined ? !!more : commentCount > comments.length),
   });
 })()''';
 
@@ -290,6 +382,7 @@ String xhsFloorRepliesScript(String feedId, String commentId) =>
     '''(() => {
   $xhsCommentStateHelpers
   $xhsAvatarHelpers
+  $_commercialHelpers
   const detail = noteDetail(${jsonEncode(feedId)});
   const note = field(detail, 'note') || {};
   const token = field(note, 'xsecToken', 'xsec_token') || '';
@@ -321,6 +414,7 @@ String xhsFloorRepliesScript(String feedId, String commentId) =>
     || liveComment(root?.querySelector('.comment-item'), targetId)
     || findComment(rootComments(detail), targetId);
   if (!parent) return '';
+  $_commentCommercialHelpers
   const commentLocation = commentLocations(detail);
   const mapComment = (comment) => {
     const user = field(comment, 'userInfo', 'user_info', 'user') || {};
@@ -337,8 +431,9 @@ String xhsFloorRepliesScript(String feedId, String commentId) =>
           url: userId ? 'https://www.xiaohongshu.com/user/profile/' + encodeURIComponent(userId)
             + '?xsec_token=' + encodeURIComponent(userToken) + '&xsec_source=pc_note' : '',
         },
-        id: userId, name: user.nickname || user.nickName || '未知用户', ...avatarFields(user),
+        id: userId, name: field(user, 'nickname', 'nickName') || '未知用户', ...avatarFields(user),
       },
+      commercialSignals: commentSignals(comment),
       location: commentLocation(comment),
       body: field(comment, 'content') || '', likes: count(field(comment, 'likeCount', 'like_count')),
       liked: typeof field(comment, 'liked', 'isLiked', 'is_liked') === 'boolean'
@@ -386,20 +481,19 @@ String xhsProfileScript(
   String section = 'note',
 ]) =>
     '''(() => {
+  $xhsCommentStateHelpers
   $xhsAvatarHelpers
-  const unwrap = (value) => value && value.value !== undefined
-      ? value.value
-      : value && value._value !== undefined ? value._value
-      : value && value._rawValue !== undefined ? value._rawValue : value;
-  const state = window.__INITIAL_STATE__?.user;
+  $_commercialHelpers
+  const state = field(window.__INITIAL_STATE__, 'user');
   const pageData = unwrap(state?.userPageData);
   const notes = unwrap(state?.notes);
   if (!pageData || !Array.isArray(notes)) return '';
   const active = unwrap(state?.activeTab) || {};
   const requestedSection = ${jsonEncode(section)};
-  if (active.query && active.query !== requestedSection) return '';
-  const feeds = Array.isArray(notes[active.index || 0]) ? notes[active.index || 0] : [];
-  const basic = pageData.basicInfo || {};
+  if (unwrap(active.query) && unwrap(active.query) !== requestedSection) return '';
+  const tab = unwrap(notes[unwrap(active.index) || 0]);
+  const feeds = Array.isArray(tab) ? tab : [];
+  const basic = unwrap(pageData.basicInfo) || {};
   const interactions = Array.isArray(pageData.interactions) ? pageData.interactions : [];
   const count = (value) => {
     const raw = String(value || '').replaceAll(',', '').trim();
@@ -423,11 +517,14 @@ String xhsProfileScript(
   const highImage = (image) => highImages(image)[0] || '';
   const previewImage = (image) => first(image?.urlPre, image?.url_pre, sceneImage(image, /prv|preview/i),
     image?.urlDefault, image?.url_default, image?.url, ...imageEntries(image).map((entry) => entry.url));
-  const items = feeds.filter((feed) => feed && (!feed.modelType || feed.modelType === 'note')).map((feed) => {
-    const card = feed.noteCard || {};
-    const user = card.user || {};
-    const cover = card.cover || {};
-    const info = card.interactInfo || {};
+  const items = feeds.map(unwrap).filter(retainNote).map((feed) => {
+    const card = field(feed, 'noteCard', 'note_card') || {};
+    const user = field(card, 'user') || {};
+    const authorId = field(user, 'userId', 'user_id');
+    const cover = field(card, 'cover') || {};
+    const info = field(card, 'interactInfo', 'interact_info') || {};
+    const id = unwrap(feed.id);
+    const isVideo = unwrap(card.type) === 'video';
     const coverUrl = highImage(cover);
     const coverPreviewUrl = previewImage(cover);
     const streamGroups = card.video?.media?.stream || {};
@@ -437,20 +534,21 @@ String xhsProfileScript(
       || streams.find((value) => value);
     const videoUrl = stream ? first(stream.masterUrl, stream.url,
       ...(Array.isArray(stream.backupUrls) ? stream.backupUrls : [])) : '';
-    const token = feed.xsecToken || ${jsonEncode(xsecToken)};
-    const profileUrl = user.userId
-      ? 'https://www.xiaohongshu.com/user/profile/' + encodeURIComponent(user.userId)
+    const token = field(feed, 'xsecToken', 'xsec_token') || ${jsonEncode(xsecToken)};
+    const profileUrl = authorId
+      ? 'https://www.xiaohongshu.com/user/profile/' + encodeURIComponent(authorId)
         + '?xsec_token=' + encodeURIComponent(token) + '&xsec_source=pc_note' : '';
     return {
       ref: {
-        source: 'xhs', id: feed.id || '', token,
-        url: feed.id ? 'https://www.xiaohongshu.com/explore/' + encodeURIComponent(feed.id)
+        source: 'xhs', id: id || '', token,
+        url: id ? 'https://www.xiaohongshu.com/explore/' + encodeURIComponent(id)
           + '?xsec_token=' + encodeURIComponent(token) + '&xsec_source=pc_feed' : '',
       },
-      title: card.displayTitle || '', summary: card.desc || '',
+      commercialSignals: commercial([feed, card], !authorId),
+      title: field(card, 'displayTitle', 'display_title') || '', summary: unwrap(card.desc) || '',
       author: {
-        ref: {source: 'xhs', id: user.userId || ${jsonEncode(userId)}, token, url: profileUrl},
-        id: user.userId || ${jsonEncode(userId)}, name: user.nickname || user.nickName || basic.nickname || '未知用户',
+        ref: {source: 'xhs', id: authorId || ${jsonEncode(userId)}, token, url: profileUrl},
+        id: authorId || ${jsonEncode(userId)}, name: field(user, 'nickname', 'nickName') || basic.nickname || '未知用户',
         ...avatarFields(user, basic),
       },
       stats: {
@@ -458,8 +556,8 @@ String xhsProfileScript(
         favorites: count(info.collectedCount), shares: count(info.sharedCount),
       },
       media: coverUrl ? [{
-        kind: card.type === 'video' ? 'video' : 'image',
-        url: card.type === 'video' ? videoUrl : coverUrl, previewUrl: coverPreviewUrl || coverUrl, imageUrls: highImages(cover),
+        kind: isVideo ? 'video' : 'image',
+        url: isVideo ? videoUrl : coverUrl, previewUrl: coverPreviewUrl || coverUrl, imageUrls: highImages(cover),
         width: cover.width || 0, height: cover.height || 0,
         durationMilliseconds: card.video?.capa ? (card.video.capa.duration || 0) * 1000 : 0,
       }] : [],
@@ -476,7 +574,7 @@ String xhsProfileScript(
     name: basic.nickname || '未知用户', ...avatarFields(basic),
     description: basic.desc || '', redId: basic.redId || '', location: basic.ipLocation || '',
     stats: interactions.map((entry) => ({name: entry.name || entry.type || '', count: String(entry.count || '0')})),
-    items, nextCursor: items.length ? 'more' : '', hasMore: items.length > 0 && !end,
+    items, nextCursor: feeds.length ? 'more' : '', hasMore: feeds.length > 0 && !end,
   });
 })()''';
 

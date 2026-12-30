@@ -18,6 +18,7 @@ import (
 type forumDirectory struct {
 	ready   chan struct{}
 	cancel  context.CancelFunc
+	waiters int
 	expires time.Time
 	names   []string
 	err     error
@@ -46,23 +47,39 @@ func (p *Provider) followedForumNames(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	entry := p.directory
-	if entry != nil && (entry.expires.IsZero() || time.Now().Before(entry.expires)) {
+	if entry != nil && time.Now().Before(entry.expires) {
 		p.sessionMu.Unlock()
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-entry.ready:
-			return slices.Clone(entry.names), entry.err
-		}
+		return slices.Clone(entry.names), entry.err
 	}
-	fetchCtx, cancel := context.WithCancel(ctx)
-	entry = &forumDirectory{ready: make(chan struct{}), cancel: cancel}
-	p.directory = entry
+	if entry == nil || !entry.expires.IsZero() {
+		// The session owns the fetch. Each caller has its own wait deadline.
+		fetchCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+		entry = &forumDirectory{ready: make(chan struct{}), cancel: cancel}
+		p.directory = entry
+		go p.loadDirectory(fetchCtx, session, entry)
+	}
+	entry.waiters++
 	p.sessionMu.Unlock()
 
-	names, err := p.fetchForumNames(fetchCtx, session)
-	cancel()
+	select {
+	case <-ctx.Done():
+		p.sessionMu.Lock()
+		entry.waiters--
+		if entry.waiters == 0 && p.directory == entry && entry.cancel != nil {
+			p.invalidateDirectoryLocked()
+		}
+		p.sessionMu.Unlock()
+		return nil, ctx.Err()
+	case <-entry.ready:
+		return slices.Clone(entry.names), entry.err
+	}
+}
+
+func (p *Provider) loadDirectory(ctx context.Context, session sessionData, entry *forumDirectory) {
+	names, err := p.fetchForumNames(ctx, session)
 	p.sessionMu.Lock()
+	defer p.sessionMu.Unlock()
+	entry.cancel()
 	entry.cancel = nil
 	if p.directory != entry {
 		names, err = nil, context.Canceled
@@ -73,8 +90,6 @@ func (p *Provider) followedForumNames(ctx context.Context) ([]string, error) {
 	}
 	entry.names, entry.err = names, err
 	close(entry.ready)
-	p.sessionMu.Unlock()
-	return slices.Clone(names), err
 }
 
 func (p *Provider) fetchForumNames(ctx context.Context, session sessionData) ([]string, error) {

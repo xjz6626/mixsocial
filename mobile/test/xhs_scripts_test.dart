@@ -6,6 +6,107 @@ import 'package:mixsocial_mobile/src/xhs_scripts.dart';
 
 void main() {
   test(
+    'rejects non-notes and ads, preserves raw pagination and brand signals',
+    () async {
+      final ads = [
+        {'id': 'a', 'model_type': 'live'},
+        {'id': 'b', 'is_ad': true, 'noteCard': {}},
+        {
+          'id': 'c',
+          'note_card': {'isAd': 1},
+        },
+        {
+          'id': 'd',
+          'adInfo': {'id': 1},
+        },
+        {
+          'id': 'e',
+          'noteCard': {
+            'ad_info': {'id': 2},
+          },
+        },
+      ];
+      final state = {
+        'feed': {'feeds': ads, 'has_more': true},
+      };
+      final empty = await _parse(xhsFeedScript, state: state);
+      expect(empty['items'], isEmpty);
+      expect(empty['hasMore'], isTrue);
+      ads.add({
+        'id': 'ok',
+        'brand_partnership': true,
+        'note_card': {
+          'goodsInfo': {'url': 'https://item.jd.com/123'},
+          'shopping_tags': [
+            {'name': '商品'},
+          ],
+        },
+      });
+      final result = await _parse(xhsFeedScript, state: state);
+      final signals = (result['items'] as List).single['commercialSignals'];
+      expect(signals['sponsored'], isTrue);
+      expect(signals['productCard'], isTrue);
+      expect(signals['shoppingTags'], ['商品']);
+      expect(signals['outboundHosts'], ['item.jd.com']);
+    },
+  );
+
+  test(
+    'profile owner fallback is inferred and real authors remain identifiable',
+    () async {
+      final result = await _parse(
+        xhsProfileScript('owner', 'token'),
+        state: {
+          'user': {
+            'userPageData': {'basicInfo': {}},
+            'notes': [
+              [
+                {
+                  'id': 'a',
+                  'noteCard': {'brandPartner': true},
+                },
+                {
+                  'id': 'b',
+                  'note_card': {
+                    'user': {'user_id': 'real'},
+                  },
+                },
+                {'id': 'c', 'isAd': true},
+              ],
+            ],
+          },
+        },
+      );
+      final items = result['items'] as List;
+      expect(items, hasLength(2));
+      expect(items.first['author']['id'], 'owner');
+      expect(items.first['commercialSignals']['authorInferred'], isTrue);
+      expect(items.first['commercialSignals']['sponsored'], isTrue);
+      expect(items.last['author']['id'], 'real');
+      expect(items.last['commercialSignals'], isNull);
+    },
+  );
+
+  test('detail and pinned comments retain promotional links', () async {
+    final detail = await _parse(
+      xhsDetailScript('note-1', ''),
+      state: _noteState({
+        'id': 'comment',
+        'is_top': true,
+        'content': 'https://u.jd.com/abc?aff_id=private',
+      }),
+      setup:
+          '''window.__INITIAL_STATE__.note.noteDetailMap._value['note-1'].note.value.goods_card = {url:'https://detail.tmall.com/item'};''',
+    );
+    expect(detail['commercialSignals']['productCard'], isTrue);
+    expect(detail['commercialSignals']['outboundHosts'], ['detail.tmall.com']);
+    final signals = (detail['comments'] as List).single['commercialSignals'];
+    expect(signals['pinned'], isTrue);
+    expect(signals['outboundHosts'], ['u.jd.com']);
+    expect(signals['affiliateMarkers'], ['aff_id']);
+  });
+
+  test(
     'feed thumbnails select the largest default scene, not preview',
     () async {
       final result = await _parse(
@@ -315,6 +416,187 @@ void main() {
         (result['comments'] as List).map((dynamic comment) => comment['body']),
         <String>['首屏', '滚动后评论'],
       );
+    },
+  );
+
+  test(
+    'inactive metadata objects and recursive Vue refs are handled cleanly',
+    () async {
+      final result = await _parse(
+        xhsFeedScript,
+        state: <String, Object?>{
+          'feed': <String, Object?>{
+            '_value': <String, Object?>{
+              'value': <String, Object?>{
+                'has_more': <String, Object?>{'value': true},
+                'feeds': <String, Object?>{
+                  '_rawValue': <Object?>[
+                    <String, Object?>{
+                      'value': <String, Object?>{
+                        'id': <String, Object?>{
+                          '_value': <String, Object?>{'value': 'clean-1'},
+                        },
+                        'adInfo': <String, Object?>{},
+                        'ad_info': <String, Object?>{
+                          'id': 0,
+                          'flag': 'false',
+                          'nested': <String, Object?>{'empty': ' '},
+                        },
+                        'brand_partnership': <String, Object?>{
+                          'active': false,
+                        },
+                        'noteCard': <String, Object?>{
+                          '_value': <String, Object?>{
+                            'displayTitle': <String, Object?>{
+                              'value': '普通笔记',
+                            },
+                            'goodsInfo': <String, Object?>{},
+                            'user': <String, Object?>{
+                              'value': <String, Object?>{
+                                'user_id': <String, Object?>{'value': 'u-1'},
+                                'nickname': '作者',
+                              },
+                            },
+                          },
+                        },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        },
+      );
+      final items = result['items'] as List;
+      expect(items, hasLength(1));
+      expect(items.single['ref']['id'], 'clean-1');
+      expect(items.single['title'], '普通笔记');
+      expect(items.single['author']['id'], 'u-1');
+      expect(items.single['commercialSignals'], isNull);
+      expect(result['hasMore'], isTrue);
+
+      final profile = await _parse(
+        xhsProfileScript('owner', 'token'),
+        state: <String, Object?>{
+          'user': <String, Object?>{
+            'value': <String, Object?>{
+              'userPageData': <String, Object?>{
+                '_value': <String, Object?>{
+                  'basicInfo': <String, Object?>{'nickname': '博主'},
+                },
+              },
+              'notes': <String, Object?>{
+                '_rawValue': <Object?>[
+                  <String, Object?>{
+                    'value': <Object?>[
+                      <String, Object?>{
+                        'value': <String, Object?>{
+                          'id': <String, Object?>{'value': 'p-1'},
+                          'adInfo': <String, Object?>{},
+                          'note_card': <String, Object?>{
+                            'value': <String, Object?>{
+                              'display_title': '个人主页笔记',
+                              'goodsCard': <String, Object?>{},
+                              'user': <String, Object?>{'userId': 'real-u'},
+                            },
+                          },
+                        },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+          },
+        },
+      );
+      final profileItems = profile['items'] as List;
+      expect(profileItems, hasLength(1));
+      expect(profileItems.single['ref']['id'], 'p-1');
+      expect(profileItems.single['commercialSignals'], isNull);
+    },
+  );
+
+  test(
+    'detail distinguishes unsettled SSR empty comments from settled empty threads',
+    () async {
+      Map<String, Object?> emptyNoteState({
+        required Object commentCount,
+        Map<String, Object?> commentExtra = const <String, Object?>{},
+      }) => <String, Object?>{
+        'note': <String, Object?>{
+          'noteDetailMap': <String, Object?>{
+            'note-1': <String, Object?>{
+              'note': <String, Object?>{
+                'noteId': 'note-1',
+                'interactInfo': <String, Object?>{'commentCount': commentCount},
+              },
+              'comments': <String, Object?>{
+                'list': <Object?>[],
+                ...commentExtra,
+              },
+            },
+          },
+        },
+      };
+
+      // Positive SSR count with has_more=false before first page loads.
+      final pending = await _parse(
+        xhsDetailScript('note-1', 'token'),
+        state: emptyNoteState(
+          commentCount: 5,
+          commentExtra: const <String, Object?>{'has_more': false},
+        ),
+      );
+      expect(pending['commentsSettled'], isFalse);
+      expect(pending['stats']['comments'], 5);
+      expect(pending['hasMore'], isFalse);
+
+      // Zero comment count is immediately settled.
+      final zero = await _parse(
+        xhsDetailScript('note-1', 'token'),
+        state: emptyNoteState(commentCount: 0),
+      );
+      expect(zero['commentsSettled'], isTrue);
+      expect(zero['stats']['comments'], 0);
+      expect(zero['hasMore'], isFalse);
+
+      // Explicit loading=false and has_more=false settles even with stale SSR count.
+      final doneLoading = await _parse(
+        xhsDetailScript('note-1', 'token'),
+        state: emptyNoteState(
+          commentCount: 5,
+          commentExtra: const <String, Object?>{
+            'loading': false,
+            'has_more': false,
+          },
+        ),
+      );
+      expect(doneLoading['commentsSettled'], isTrue);
+      expect(doneLoading['stats']['comments'], 0);
+      expect(doneLoading['hasMore'], isFalse);
+
+      // DOM end-container or empty placeholder settles empty comments.
+      final endedDom = await _parse(
+        xhsDetailScript('note-1', 'token'),
+        state: emptyNoteState(commentCount: 5),
+        setup:
+            "document.querySelector = (sel) => sel.includes('.end-container') ? {} : null;",
+      );
+      expect(endedDom['commentsSettled'], isTrue);
+      expect(endedDom['stats']['comments'], 0);
+      expect(endedDom['hasMore'], isFalse);
+
+      final emptyDom = await _parse(
+        xhsDetailScript('note-1', 'token'),
+        state: emptyNoteState(commentCount: 5),
+        setup:
+            "document.querySelector = (sel) => sel === '.comments-container' ? {textContent: '暂无评论'} : null;",
+      );
+      expect(emptyDom['commentsSettled'], isTrue);
+      expect(emptyDom['stats']['comments'], 0);
+      expect(emptyDom['hasMore'], isFalse);
     },
   );
 }

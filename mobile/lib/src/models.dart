@@ -518,9 +518,110 @@ class MediaItem {
   };
 }
 
+class CommercialSignals {
+  const CommercialSignals({
+    this.explicitAd = false,
+    this.sponsored = false,
+    this.paidContent = false,
+    this.mcn = false,
+    this.pinned = false,
+    this.productCard = false,
+    this.authorInferred = false,
+    this._shoppingTags = const [],
+    this._outboundHosts = const [],
+    this._affiliateMarkers = const [],
+  });
+
+  final bool explicitAd;
+  final bool sponsored;
+  final bool paidContent;
+  final bool mcn;
+  final bool pinned;
+  final bool productCard;
+  final bool authorInferred;
+  final List<String> _shoppingTags;
+  List<String> get shoppingTags => List.unmodifiable(_shoppingTags);
+  final List<String> _outboundHosts;
+  List<String> get outboundHosts => List.unmodifiable(_outboundHosts);
+  final List<String> _affiliateMarkers;
+  List<String> get affiliateMarkers => List.unmodifiable(_affiliateMarkers);
+
+  factory CommercialSignals.fromJson(Map<String, Object?> json) =>
+      CommercialSignals(
+        explicitAd: json['explicitAd'] == true,
+        sponsored: json['sponsored'] == true,
+        paidContent: json['paidContent'] == true,
+        mcn: json['mcn'] == true,
+        pinned: json['pinned'] == true,
+        productCard: json['productCard'] == true,
+        authorInferred: json['authorInferred'] == true,
+        shoppingTags: listOf(json['shoppingTags']).whereType<String>().toList(),
+        outboundHosts: listOf(
+          json['outboundHosts'],
+        ).whereType<String>().toList(),
+        affiliateMarkers: listOf(
+          json['affiliateMarkers'],
+        ).whereType<String>().toList(),
+      );
+
+  Map<String, Object?> toJson() => {
+    if (explicitAd) 'explicitAd': true,
+    if (sponsored) 'sponsored': true,
+    if (paidContent) 'paidContent': true,
+    if (mcn) 'mcn': true,
+    if (pinned) 'pinned': true,
+    if (productCard) 'productCard': true,
+    if (authorInferred) 'authorInferred': true,
+    if (_shoppingTags.isNotEmpty) 'shoppingTags': shoppingTags,
+    if (_outboundHosts.isNotEmpty) 'outboundHosts': outboundHosts,
+    if (_affiliateMarkers.isNotEmpty) 'affiliateMarkers': affiliateMarkers,
+  };
+
+  CommercialSignals copyWith({
+    bool? explicitAd,
+    bool? sponsored,
+    bool? paidContent,
+    bool? mcn,
+    bool? pinned,
+    bool? productCard,
+    bool? authorInferred,
+    List<String>? shoppingTags,
+    List<String>? outboundHosts,
+    List<String>? affiliateMarkers,
+  }) => CommercialSignals(
+    explicitAd: explicitAd ?? this.explicitAd,
+    sponsored: sponsored ?? this.sponsored,
+    paidContent: paidContent ?? this.paidContent,
+    mcn: mcn ?? this.mcn,
+    pinned: pinned ?? this.pinned,
+    productCard: productCard ?? this.productCard,
+    authorInferred: authorInferred ?? this.authorInferred,
+    shoppingTags: shoppingTags ?? this.shoppingTags,
+    outboundHosts: outboundHosts ?? this.outboundHosts,
+    affiliateMarkers: affiliateMarkers ?? this.affiliateMarkers,
+  );
+
+  CommercialSignals merge(CommercialSignals other) => CommercialSignals(
+    explicitAd: explicitAd || other.explicitAd,
+    sponsored: sponsored || other.sponsored,
+    paidContent: paidContent || other.paidContent,
+    mcn: mcn || other.mcn,
+    pinned: pinned || other.pinned,
+    productCard: productCard || other.productCard,
+    authorInferred: authorInferred || other.authorInferred,
+    shoppingTags: {..._shoppingTags, ...other._shoppingTags}.toList(),
+    outboundHosts: {..._outboundHosts, ...other._outboundHosts}.toList(),
+    affiliateMarkers: {
+      ..._affiliateMarkers,
+      ...other._affiliateMarkers,
+    }.toList(),
+  );
+}
+
 class FeedItem {
   const FeedItem({
     required this.ref,
+    this.commercialSignals,
     required this.title,
     required this.author,
     required this.stats,
@@ -538,6 +639,7 @@ class FeedItem {
   String get location => _normalizeLocation(_location);
 
   final ContentRef ref;
+  final CommercialSignals? commercialSignals;
   final String title;
   final String summary;
   final Author author;
@@ -560,6 +662,9 @@ class FeedItem {
   factory FeedItem.fromJson(Map<String, Object?> json) {
     final ref = ContentRef.fromJson(mapOf(json['ref']));
     return FeedItem(
+      commercialSignals: json['commercialSignals'] == null
+          ? null
+          : CommercialSignals.fromJson(mapOf(json['commercialSignals'])),
       location: json['location'] as String? ?? '',
       ref: ref,
       title: normalizeSocialText(json['title']?.toString() ?? ''),
@@ -579,6 +684,8 @@ class FeedItem {
 
   Map<String, Object?> toJson() => <String, Object?>{
     'ref': ref.toJson(),
+    if (commercialSignals != null)
+      'commercialSignals': commercialSignals!.toJson(),
     if (location.isNotEmpty) 'location': location,
     'title': title,
     if (summary.isNotEmpty) 'summary': summary,
@@ -596,6 +703,7 @@ class FeedItem {
 
   FeedItem copyWith({
     String? location,
+    CommercialSignals? commercialSignals,
     String? title,
     String? summary,
     Author? author,
@@ -607,6 +715,7 @@ class FeedItem {
     bool? localSaved,
   }) => FeedItem(
     location: location ?? _location,
+    commercialSignals: commercialSignals ?? this.commercialSignals,
     ref: ref,
     title: title ?? this.title,
     summary: summary ?? this.summary,
@@ -650,6 +759,7 @@ class FeedPage {
 class FeedComment {
   const FeedComment({
     required this.ref,
+    this.commercialSignals,
     required this.author,
     required this.body,
     this._location = '',
@@ -666,6 +776,7 @@ class FeedComment {
   String get location => _normalizeLocation(_location);
 
   final ContentRef ref;
+  final CommercialSignals? commercialSignals;
   final Author author;
   final String body;
   final DateTime? publishedAt;
@@ -680,6 +791,9 @@ class FeedComment {
   factory FeedComment.fromJson(Map<String, Object?> json, SourceId source) {
     final refJson = mapOf(json['ref']);
     return FeedComment(
+      commercialSignals: json['commercialSignals'] == null
+          ? null
+          : CommercialSignals.fromJson(mapOf(json['commercialSignals'])),
       location: json['location'] as String? ?? '',
       ref: refJson.isEmpty
           ? ContentRef(source: source, id: json['id']?.toString() ?? '')
@@ -702,6 +816,8 @@ class FeedComment {
 
   Map<String, Object?> toJson() => <String, Object?>{
     'ref': ref.toJson(),
+    if (commercialSignals != null)
+      'commercialSignals': commercialSignals!.toJson(),
     if (location.isNotEmpty) 'location': location,
     'author': author.toJson(),
     'body': body,
@@ -718,12 +834,14 @@ class FeedComment {
 
   FeedComment copyWith({
     String? location,
+    CommercialSignals? commercialSignals,
     int? likes,
     bool? liked,
     List<MediaItem>? media,
     List<FeedComment>? replies,
   }) => FeedComment(
     location: location ?? _location,
+    commercialSignals: commercialSignals ?? this.commercialSignals,
     ref: ref,
     author: author,
     body: body,

@@ -492,3 +492,69 @@ func TestMixedFeedReachesNinthForum(t *testing.T) {
 		t.Fatalf("last %+v err=%v", last, err)
 	}
 }
+
+func TestCommercialLinksKeepForumAndReplyEvidence(t *testing.T) {
+	link := appendString(appendString(nil, 2, "商品"), 3, "https://s.click.taobao.com/example")
+	item, err := decodeThread(appendBytes(nil, 142, link), "单车")
+	if err != nil || len(item.Tags) != 1 || item.Tags[0] != "单车吧" {
+		t.Fatalf("thread: %+v %v", item, err)
+	}
+	post, err := decodePost(appendBytes(nil, 5, link), item.Ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := decodeSubPost(appendBytes(nil, 2, link), item.Ref, "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	detail := domain.Detail{Item: item}
+	applyMainPost(&detail, post, nil)
+	for _, s := range []*domain.CommercialSignals{item.CommercialSignals, detail.CommercialSignals, post.CommercialSignals, reply.CommercialSignals} {
+		if s == nil || len(s.OutboundHosts) != 1 || s.OutboundHosts[0] != "s.click.taobao.com" {
+			t.Fatalf("signals: %+v", s)
+		}
+	}
+}
+
+func TestForumBatchCursorPastEnd(t *testing.T) {
+	p := New(Config{Forums: []string{"go"}, Client: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.Contains(body, encodeThreadsRequest("go", 3, 20, 6)) {
+			t.Error("expected page 3 after directory shrank")
+		}
+		return protoHTTPResponse(r, testThreadResponse()), nil
+	})}})
+	page, err := p.Feed(t.Context(), "forums:2:1:false")
+	if err != nil || len(page.Items) != 0 || page.HasMore || page.NextCursor != "" {
+		t.Fatalf("exhausted: %+v err=%v", page, err)
+	}
+	page, err = p.Feed(t.Context(), "forums:2:8:true")
+	if err != nil || len(page.Items) != 1 || page.HasMore || page.NextCursor != "" {
+		t.Fatalf("advanced: %+v err=%v", page, err)
+	}
+}
+
+func TestExpiredBatchDrainsBufferedForums(t *testing.T) {
+	ctx := t.Context()
+	batch, cancel := context.WithCancel(ctx)
+	cancel()
+	completed := make(chan forumResult, 8)
+	for i := 7; i > 0; i-- {
+		completed <- forumResult{index: i}
+	}
+	results := make([]*forumResult, 8)
+	if err := collectForumResults(ctx, batch, completed, results); err != nil {
+		t.Fatal(err)
+	}
+	if results[0] != nil {
+		t.Fatal("pending forum returned a result")
+	}
+	for i := 1; i < len(results); i++ {
+		if results[i] == nil || results[i].index != i {
+			t.Fatalf("lost buffered result %d", i)
+		}
+	}
+}

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
@@ -5,8 +7,15 @@ import 'package:flutter_staggered_grid_view/flutter_staggered_grid_view.dart';
 import 'app_controller.dart';
 import 'design_system.dart';
 import 'feed_widgets.dart';
+import 'local_settings.dart';
 import 'models.dart';
 import 'relationship_actions.dart';
+import 'source_diagnostics.dart';
+
+final _viewedOnceBySettings = Expando<Set<String>>('adViewedOnce');
+
+Set<String> _viewedOnceFor(LocalSettings settings) =>
+    _viewedOnceBySettings[settings] ??= <String>{};
 
 class HomeFeedCards extends StatelessWidget {
   const HomeFeedCards({
@@ -27,6 +36,7 @@ class HomeFeedCards extends StatelessWidget {
   Future<void> _blockForum(BuildContext context, FeedItem item) async {
     final forum = item.forumName;
     if (forum.isEmpty) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (BuildContext context) => AlertDialog(
@@ -45,7 +55,18 @@ class HomeFeedCards extends StatelessWidget {
       ),
     );
     if (confirmed == true) {
-      await controller.setForumBlocked(forum, true);
+      try {
+        await controller.setForumBlocked(forum, true);
+      } catch (error) {
+        sourceDiagnostics.record(item.ref.source, '屏蔽贴吧', error);
+        if (messenger != null && messenger.mounted) {
+          messenger
+            ..hideCurrentSnackBar()
+            ..showSnackBar(
+              SnackBar(content: Text('屏蔽贴吧失败：${safeLocalMessage(error)}')),
+            );
+        }
+      }
     }
   }
 
@@ -59,15 +80,20 @@ class HomeFeedCards extends StatelessWidget {
       final canOpenAuthor =
           controller.supportsProfile(item.ref.source) &&
           item.author.ref.id.isNotEmpty;
-      final card = buildCard(
+      final card = _AdCard(
+        key: ValueKey(item.key),
+        controller: controller,
         item: item,
-        density: controller.density,
-        onTap: () => onOpen(item),
-        onAuthorTap: canOpenAuthor ? () => onAuthorTap(item.author) : null,
-        onForumTap: onForumTap,
-        onBlockForum: () => _blockForum(context, item),
-        onAuthorActions: () => onAuthorActions(item.author),
-        quickActions: _LibraryActions(controller: controller, item: item),
+        child: buildCard(
+          item: item,
+          density: controller.density,
+          onTap: () => onOpen(item),
+          onAuthorTap: canOpenAuthor ? () => onAuthorTap(item.author) : null,
+          onForumTap: onForumTap,
+          onBlockForum: () => unawaited(_blockForum(context, item)),
+          onAuthorActions: () => onAuthorActions(item.author),
+          quickActions: _LibraryActions(controller: controller, item: item),
+        ),
       );
       if (masonry) return card;
       return Align(
@@ -105,7 +131,88 @@ class HomeFeedCards extends StatelessWidget {
   }
 }
 
-enum _LibraryAction { save, readLater }
+class _AdCard extends StatefulWidget {
+  const _AdCard({
+    super.key,
+    required this.controller,
+    required this.item,
+    required this.child,
+  });
+  final MixsocialController controller;
+  final FeedItem item;
+  final Widget child;
+
+  @override
+  State<_AdCard> createState() => _AdCardState();
+}
+
+class _AdCardState extends State<_AdCard> {
+  Future<void> _allow(BuildContext context, LocalSettings settings) async {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    try {
+      _viewedOnceFor(settings).remove(widget.item.key);
+      await settings.adFeedback.allow(widget.item);
+    } catch (error) {
+      sourceDiagnostics.record(widget.item.ref.source, '更新软广状态', error);
+      if (messenger != null && messenger.mounted) {
+        messenger
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(content: Text('更新软广状态失败：${safeLocalMessage(error)}')),
+          );
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final settings = widget.controller.settings;
+    return ValueListenableBuilder<int>(
+      valueListenable: settings.adFilterVersion,
+      child: widget.child,
+      builder: (context, _, child) {
+        final verdict = settings.classifyAd(widget.item);
+        final viewedOnce = _viewedOnceFor(settings);
+        if (!verdict.collapsed || viewedOnce.contains(widget.item.key)) {
+          return child!;
+        }
+        final colors = Theme.of(context).colorScheme;
+        return Card(
+          color: colors.surfaceContainerLow,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '疑似软广（命中：${verdict.reasons.join('、')}）',
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    color: colors.onSurfaceVariant,
+                  ),
+                ),
+                Wrap(
+                  children: [
+                    TextButton(
+                      onPressed: () =>
+                          setState(() => viewedOnce.add(widget.item.key)),
+                      child: const Text('查看一次'),
+                    ),
+                    TextButton(
+                      onPressed: () => unawaited(_allow(context, settings)),
+                      child: const Text('不是广告'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+enum _LibraryAction { save, readLater, markAd, undoAd }
 
 class _LibraryActions extends StatelessWidget {
   const _LibraryActions({required this.controller, required this.item});
@@ -114,8 +221,24 @@ class _LibraryActions extends StatelessWidget {
   final FeedItem item;
 
   Future<void> _open(BuildContext context) async {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    final feedback = controller.settings.adFeedback;
+    final marked = feedback.isConfirmed(item.key);
     final saved = controller.isSaved(item);
-    final later = await controller.isReadLater(item);
+    final bool later;
+    try {
+      later = await controller.isReadLater(item);
+    } catch (error) {
+      sourceDiagnostics.record(item.ref.source, '读取稍后阅读状态', error);
+      if (messenger != null && messenger.mounted) {
+        messenger
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(content: Text('读取稍后阅读状态失败：${safeLocalMessage(error)}')),
+          );
+      }
+      return;
+    }
     if (!context.mounted) return;
     final action = await showModalBottomSheet<_LibraryAction>(
       context: context,
@@ -138,16 +261,72 @@ class _LibraryActions extends StatelessWidget {
               title: Text(later ? '移出稍后阅读' : '稍后阅读'),
               onTap: () => Navigator.pop(context, _LibraryAction.readLater),
             ),
+            ListTile(
+              leading: const Icon(Icons.flag_outlined),
+              title: Text(marked ? '撤销软广标记' : '标记为软广'),
+              onTap: () => Navigator.pop(
+                context,
+                marked ? _LibraryAction.undoAd : _LibraryAction.markAd,
+              ),
+            ),
           ],
         ),
       ),
     );
     if (action == null) return;
-    switch (action) {
-      case _LibraryAction.save:
-        await controller.setLocalSaved(item, !saved);
-      case _LibraryAction.readLater:
-        await controller.setReadLater(item, !later);
+    try {
+      switch (action) {
+        case _LibraryAction.markAd:
+          _viewedOnceFor(controller.settings).remove(item.key);
+          await feedback.mark(item);
+          if (messenger != null && messenger.mounted) {
+            messenger
+              ..hideCurrentSnackBar()
+              ..showSnackBar(
+                SnackBar(
+                  content: const Text('已标记为软广'),
+                  action: SnackBarAction(
+                    label: '撤销',
+                    onPressed: () => unawaited(
+                      feedback.undo(item).catchError((Object error) {
+                        sourceDiagnostics.record(
+                          item.ref.source,
+                          '撤销软广标记',
+                          error,
+                        );
+                        if (messenger.mounted) {
+                          messenger
+                            ..hideCurrentSnackBar()
+                            ..showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  '撤销软广标记失败：${safeLocalMessage(error)}',
+                                ),
+                              ),
+                            );
+                        }
+                      }),
+                    ),
+                  ),
+                ),
+              );
+          }
+        case _LibraryAction.undoAd:
+          await feedback.undo(item);
+        case _LibraryAction.save:
+          await controller.setLocalSaved(item, !saved);
+        case _LibraryAction.readLater:
+          await controller.setReadLater(item, !later);
+      }
+    } catch (error) {
+      sourceDiagnostics.record(item.ref.source, '更新卡片操作', error);
+      if (messenger != null && messenger.mounted) {
+        messenger
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(content: Text('操作失败：${safeLocalMessage(error)}')),
+          );
+      }
     }
   }
 
@@ -159,7 +338,7 @@ class _LibraryActions extends StatelessWidget {
       size: 18,
     ),
     visualDensity: VisualDensity.compact,
-    onPressed: () => _open(context),
+    onPressed: () => unawaited(_open(context)),
   );
 }
 

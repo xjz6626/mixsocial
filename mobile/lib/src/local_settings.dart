@@ -1,7 +1,10 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'ad_classifier.dart';
+import 'ad_feedback_store.dart';
 import 'content_filters.dart';
 import 'content_identity_migration.dart';
 import 'design_system.dart';
@@ -12,7 +15,73 @@ import 'models.dart';
 import 'source_diagnostics.dart';
 
 class LocalSettings {
-  LocalSettings(this._preferences, [this._database]);
+  LocalSettings(this._preferences, [this._database, AdFeedbackStore? feedback])
+    : adFeedback = feedback ?? AdFeedbackStore.memory() {
+    adFeedback.addListener(_adFiltersChanged);
+  }
+
+  final AdFeedbackStore adFeedback;
+  final adFilterVersion = ValueNotifier<int>(0);
+  AdSensitivity _adSensitivity = AdSensitivity.standard;
+  bool _hidePaidContent = false;
+  bool _disposed = false;
+  Future<void>? _closing;
+  AdSensitivity get adSensitivity => _adSensitivity;
+  bool get hidePaidContent => _hidePaidContent;
+
+  void _adFiltersChanged() {
+    if (!_disposed) adFilterVersion.value++;
+  }
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    adFeedback.removeListener(_adFiltersChanged);
+    adFilterVersion.dispose();
+  }
+
+  Future<void> close() => _closing ??= () async {
+    dispose();
+    await adFeedback.close();
+  }();
+
+  Future<void> loadAdFilters() async {
+    final (name, paid) = await (
+      _preferences.getString('filters.adSensitivity'),
+      _preferences.getBool('filters.hidePaidContent'),
+    ).wait;
+    final sensitivity =
+        AdSensitivity.values.where((v) => v.name == name).firstOrNull ??
+        AdSensitivity.standard;
+    if (_adSensitivity == sensitivity && _hidePaidContent == (paid ?? false)) {
+      return;
+    }
+    _adSensitivity = sensitivity;
+    _hidePaidContent = paid ?? false;
+    _adFiltersChanged();
+  }
+
+  Future<void> setAdSensitivity(AdSensitivity value) => _writeFilter(() async {
+    await _preferences.setString('filters.adSensitivity', value.name);
+    _adSensitivity = value;
+    _adFiltersChanged();
+  });
+
+  Future<void> setHidePaidContent(bool value) => _writeFilter(() async {
+    await _preferences.setBool('filters.hidePaidContent', value);
+    _hidePaidContent = value;
+    _adFiltersChanged();
+  });
+
+  AdVerdict classifyAd(
+    FeedItem item, {
+    FeedDetail? detail,
+    List<FeedComment>? comments,
+  }) => AdClassifier(
+    sensitivity: adSensitivity,
+    hidePaidContent: hidePaidContent,
+    rules: adFeedback,
+  ).classify(item, detail: detail, comments: comments);
 
   final SharedPreferencesAsync _preferences;
   final LocalDatabase? _database;
@@ -72,38 +141,65 @@ class LocalSettings {
   static Future<LocalSettings> create({
     SharedPreferencesAsync? preferences,
     LocalDatabase? database,
+    AdFeedbackStore? adFeedback,
   }) async {
     final selectedPreferences = preferences ?? SharedPreferencesAsync();
     var selectedDatabase = database;
+    var openedDatabase = false;
     if (selectedDatabase == null) {
       try {
         selectedDatabase = await LocalDatabase.open();
+        openedDatabase = true;
       } catch (_) {
         // Keep the reader usable on devices whose SQLite service fails to open.
         // Existing SharedPreferences data remains the recovery path.
       }
     }
-    final settings = LocalSettings(selectedPreferences, selectedDatabase);
-    await settings._migrateLegacyStorage();
-    if (selectedDatabase != null) {
-      await Future.wait([
-        settings._migrateReadLater(),
-        settings._historyRecovery.reconcile(selectedDatabase),
-        settings._savedRecovery.reconcile(selectedDatabase),
-      ]);
+    AdFeedbackStore? openedFeedback;
+    LocalSettings? settings;
+    try {
+      openedFeedback = adFeedback == null ? await AdFeedbackStore.open() : null;
+      final created = LocalSettings(
+        selectedPreferences,
+        selectedDatabase,
+        adFeedback ?? openedFeedback,
+      );
+      settings = created;
+      await created.loadAdFilters();
+      await created._migrateLegacyStorage();
+      if (selectedDatabase != null) {
+        await Future.wait([
+          created._migrateReadLater(),
+          created._historyRecovery.reconcile(selectedDatabase),
+          created._savedRecovery.reconcile(selectedDatabase),
+        ]);
+      }
+      await migrateStoredContentPreferences(
+        selectedPreferences,
+        () async => [
+          ...await created.historyItems(),
+          ...await created.savedItems(),
+          ...await created.readLaterItems(),
+          if (selectedDatabase != null)
+            ...await selectedDatabase.organizedItems(),
+        ],
+        recoveryOnly: selectedDatabase == null,
+      );
+      return created;
+    } catch (_) {
+      settings?.dispose();
+      if (openedFeedback != null) {
+        try {
+          await openedFeedback.close();
+        } catch (_) {}
+      }
+      if (openedDatabase) {
+        try {
+          await selectedDatabase?.close();
+        } catch (_) {}
+      }
+      rethrow;
     }
-    await migrateStoredContentPreferences(
-      selectedPreferences,
-      () async => [
-        ...await settings.historyItems(),
-        ...await settings.savedItems(),
-        ...await settings.readLaterItems(),
-        if (selectedDatabase != null)
-          ...await selectedDatabase.organizedItems(),
-      ],
-      recoveryOnly: selectedDatabase == null,
-    );
-    return settings;
   }
 
   Future<FeedLayout> layoutFor(SourceId source) async {

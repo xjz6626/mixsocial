@@ -1,5 +1,6 @@
 import 'dart:collection';
 
+import 'ad_classifier.dart';
 import 'content_filters.dart';
 import 'local_database.dart';
 import 'local_settings.dart';
@@ -86,6 +87,12 @@ class FilterPreferences {
   bool isAuthorBlocked(ProfileRef profile) =>
       _filters.blockedProfiles.contains(profile.key);
 
+  AdVerdict classifyAd(
+    FeedItem item, {
+    FeedDetail? detail,
+    List<FeedComment>? comments,
+  }) => _settings.classifyAd(item, detail: detail, comments: comments);
+
   bool isItemBlocked(FeedItem item) => _filters.blocks(item);
 
   Future<void> setAuthorBlocked(Author author, bool value) async {
@@ -135,11 +142,7 @@ class FilterPreferences {
     while (_readKeys.length > LocalDatabase.historyLimit) {
       _readKeys.remove(_readKeys.first);
     }
-    // SQLite writes are serialized by LibraryRecovery so adjacent writes can
-    // share one snapshot. Queue preference-only writes here as well.
-    final write = _settings.databaseEnabled
-        ? _settings.addHistory(item)
-        : _historyWrites.then((_) => _settings.addHistory(item));
+    final write = _historyWrites.then((_) => _settings.addHistory(item));
     return _historyWrites = write.catchError((Object error) {
       sourceDiagnostics.record(item.ref.source, '缓存写入', error);
     });
@@ -154,9 +157,7 @@ class FilterPreferences {
     _historyVersion++;
     final previous = _readKeys;
     _readKeys = {};
-    final write = _settings.databaseEnabled
-        ? _settings.clearHistory()
-        : _historyWrites.then((_) => _settings.clearHistory());
+    final write = _historyWrites.then((_) => _settings.clearHistory());
     _historyWrites = write.then<void>(
       (_) {},
       onError: (Object error) {

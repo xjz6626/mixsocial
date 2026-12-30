@@ -18,7 +18,9 @@ class LibraryRecovery {
 
   String get _key => 'library.$kind.recovery.v1';
   String get _cleanKey => 'storage.recovery.$kind.clean.v1';
-  Future<void>? _pendingSnapshot;
+  int _dirtyGeneration = 0;
+  int _inFlightTarget = 0;
+  late Future<void> _inFlightSnapshot;
   String get _legacyKey => 'library.$kind';
   int get _limit =>
       kind == 'history' ? LocalDatabase.historyLimit : LocalDatabase.savedLimit;
@@ -91,19 +93,26 @@ class LibraryRecovery {
     LocalDatabase database,
     Future<void> Function() write,
   ) async {
+    late final Future<void> checkpoint;
     await _serial(() async {
-      if (_pendingSnapshot == null) {
-        await _preferences.setBool(_cleanKey, false);
-      }
+      final startBatch = _dirtyGeneration == _inFlightTarget;
+      if (startBatch) await _preferences.setBool(_cleanKey, false);
       await write();
+      _dirtyGeneration++;
+      if (startBatch) {
+        _inFlightSnapshot = Future<void>.delayed(
+          const Duration(milliseconds: 16),
+          () => _serial(() {
+            _inFlightTarget = _dirtyGeneration;
+            return _snapshot(database);
+          }),
+        );
+      }
+      // Capture the batch before releasing the queue. A snapshot can run
+      // before this caller resumes, but it cannot change its checkpoint.
+      checkpoint = _inFlightSnapshot;
     });
-    await (_pendingSnapshot ??= Future<void>.delayed(
-      const Duration(milliseconds: 16),
-      () => _serial(() {
-        _pendingSnapshot = null;
-        return _snapshot(database);
-      }),
-    ));
+    await checkpoint;
   }
 
   Future<void> _snapshot(

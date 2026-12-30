@@ -147,18 +147,21 @@ class _SourceNetworkImageState extends State<SourceNetworkImage> {
   late Future<Uint8List> _bytes;
   int _candidate = 0;
   ImageStream? _stream;
-  late final ImageStreamListener _sizeListener = ImageStreamListener((info, _) {
-    final size = Size(
-      info.image.width.toDouble(),
-      info.image.height.toDouble(),
-    );
-    info.dispose();
-    _stream!.removeListener(_sizeListener);
-    final stream = _stream;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _stream == stream) widget.onImageSize?.call(size);
-    });
-  });
+  late final ImageStreamListener _sizeListener = ImageStreamListener(
+    (info, _) {
+      final size = Size(
+        info.image.width.toDouble(),
+        info.image.height.toDouble(),
+      );
+      info.dispose();
+      _stream?.removeListener(_sizeListener);
+      final stream = _stream;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _stream == stream) widget.onImageSize?.call(size);
+      });
+    },
+    onError: (_, _) => _stream?.removeListener(_sizeListener),
+  );
 
   Image _observe(Image image) {
     if (widget.onImageSize != null) {
@@ -548,7 +551,7 @@ class _ProgressiveSourceNetworkImageState
               child: DecoratedBox(
                 decoration: BoxDecoration(color: Colors.black54),
                 child: Padding(
-                  padding: EdgeInsets.all(6),
+                  padding: EdgeInsets.fromLTRB(6, 6, 32, 6),
                   child: Text(
                     '高清加载失败，点按重试',
                     style: TextStyle(color: Colors.white, fontSize: 12),

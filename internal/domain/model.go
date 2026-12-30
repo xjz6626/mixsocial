@@ -1,6 +1,12 @@
 package domain
 
-import "time"
+import (
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
 
 type SourceID string
 
@@ -73,31 +79,85 @@ type Media struct {
 	Duration   time.Duration `json:"duration,omitempty"`
 }
 
+type CommercialSignals struct {
+	ExplicitAd       bool     `json:"explicitAd,omitempty"`
+	Sponsored        bool     `json:"sponsored,omitempty"`
+	PaidContent      bool     `json:"paidContent,omitempty"`
+	MCN              bool     `json:"mcn,omitempty"`
+	Pinned           bool     `json:"pinned,omitempty"`
+	ProductCard      bool     `json:"productCard,omitempty"`
+	ShoppingTags     []string `json:"shoppingTags,omitempty"`
+	OutboundHosts    []string `json:"outboundHosts,omitempty"`
+	AffiliateMarkers []string `json:"affiliateMarkers,omitempty"`
+	AuthorInferred   bool     `json:"authorInferred,omitempty"`
+}
+
+func (s *CommercialSignals) Optional() *CommercialSignals {
+	if s.ExplicitAd || s.Sponsored || s.PaidContent || s.MCN || s.Pinned || s.ProductCard || s.AuthorInferred ||
+		len(s.ShoppingTags)+len(s.OutboundHosts)+len(s.AffiliateMarkers) > 0 {
+		return s
+	}
+	return nil
+}
+
+var outboundLink = regexp.MustCompile(`(?i)(?:https?:)?//[^\s"'<>，。！？）)]+`)
+
+// AddLinks retains only hosts and marker names, never tracking tokens or query values.
+func (s *CommercialSignals) AddLinks(text string) {
+	for _, raw := range outboundLink.FindAllString(text, -1) {
+		u, err := url.Parse(raw)
+		if err != nil {
+			continue
+		}
+		if strings.EqualFold(u.Hostname(), "link.zhihu.com") {
+			u, err = url.Parse(u.Query().Get("target"))
+			if err != nil {
+				continue
+			}
+		}
+		host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+		if host == "" {
+			continue
+		}
+		if !slices.Contains(s.OutboundHosts, host) {
+			s.OutboundHosts = append(s.OutboundHosts, host)
+		}
+		query := u.Query()
+		for _, key := range []string{"affiliate_id", "union_id", "ali_trackid", "tk_cps_ut", "aff_id", "cps_id"} {
+			if query.Has(key) && !slices.Contains(s.AffiliateMarkers, key) {
+				s.AffiliateMarkers = append(s.AffiliateMarkers, key)
+			}
+		}
+	}
+}
+
 type Item struct {
-	Ref         Ref       `json:"ref"`
-	Location    string    `json:"location,omitempty"`
-	Title       string    `json:"title"`
-	Summary     string    `json:"summary,omitempty"`
-	Author      Author    `json:"author"`
-	PublishedAt time.Time `json:"publishedAt,omitempty"`
-	Stats       Stats     `json:"stats"`
-	Media       []Media   `json:"media,omitempty"`
-	Tags        []string  `json:"tags,omitempty"`
-	Liked       bool      `json:"liked,omitempty"`
-	Favorited   bool      `json:"favorited,omitempty"`
+	Ref               Ref                `json:"ref"`
+	CommercialSignals *CommercialSignals `json:"commercialSignals,omitempty"`
+	Location          string             `json:"location,omitempty"`
+	Title             string             `json:"title"`
+	Summary           string             `json:"summary,omitempty"`
+	Author            Author             `json:"author"`
+	PublishedAt       time.Time          `json:"publishedAt,omitempty"`
+	Stats             Stats              `json:"stats"`
+	Media             []Media            `json:"media,omitempty"`
+	Tags              []string           `json:"tags,omitempty"`
+	Liked             bool               `json:"liked,omitempty"`
+	Favorited         bool               `json:"favorited,omitempty"`
 }
 
 type Comment struct {
-	Ref         Ref       `json:"ref"`
-	Location    string    `json:"location,omitempty"`
-	Author      Author    `json:"author"`
-	Body        string    `json:"body"`
-	PublishedAt time.Time `json:"publishedAt,omitempty"`
-	Floor       int       `json:"floor,omitempty"`
-	Likes       int64     `json:"likes,omitempty"`
-	ReplyCount  int64     `json:"replyCount,omitempty"`
-	Media       []Media   `json:"media,omitempty"`
-	Replies     []Comment `json:"replies,omitempty"`
+	Ref               Ref                `json:"ref"`
+	CommercialSignals *CommercialSignals `json:"commercialSignals,omitempty"`
+	Location          string             `json:"location,omitempty"`
+	Author            Author             `json:"author"`
+	Body              string             `json:"body"`
+	PublishedAt       time.Time          `json:"publishedAt,omitempty"`
+	Floor             int                `json:"floor,omitempty"`
+	Likes             int64              `json:"likes,omitempty"`
+	ReplyCount        int64              `json:"replyCount,omitempty"`
+	Media             []Media            `json:"media,omitempty"`
+	Replies           []Comment          `json:"replies,omitempty"`
 }
 
 type CommentPage struct {

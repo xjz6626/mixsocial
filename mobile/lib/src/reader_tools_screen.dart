@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'ad_classifier.dart';
 import 'app_controller.dart';
 import 'design_system.dart';
 import 'detail_screen.dart';
@@ -476,18 +477,103 @@ class ContentSettingsScreen extends StatefulWidget {
 }
 
 class _ContentSettingsScreenState extends State<ContentSettingsScreen> {
+  Future<void> _runSetting(
+    Future<void> Function() action, {
+    bool rebuild = false,
+  }) async {
+    try {
+      await action();
+      if (rebuild && mounted) setState(() {});
+    } catch (error) {
+      sourceDiagnostics.record(SourceId.all, '保存设置', error);
+      if (!mounted) return;
+      final messenger = ScaffoldMessenger.maybeOf(context);
+      messenger
+        ?..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(content: Text('保存设置失败：${safeLocalMessage(error)}')),
+        );
+    }
+  }
+
+  Widget _adSettings() {
+    final settings = widget.controller.settings;
+    return ValueListenableBuilder<int>(
+      valueListenable: settings.adFilterVersion,
+      builder: (context, _, _) => Column(
+        children: [
+          ListTile(
+            leading: const Icon(Icons.filter_alt_outlined),
+            title: const Text('软广过滤灵敏度'),
+            subtitle: const Text('折叠首页中的疑似推广，可随时查看'),
+            trailing: DropdownButton<AdSensitivity>(
+              value: settings.adSensitivity,
+              items: [
+                for (final level in AdSensitivity.values)
+                  DropdownMenuItem(value: level, child: Text(level.label)),
+              ],
+              onChanged: (value) {
+                if (value != null) {
+                  unawaited(_runSetting(() => settings.setAdSensitivity(value)));
+                }
+              },
+            ),
+          ),
+          SwitchListTile(
+            title: const Text('屏蔽盐选/付费内容'),
+            value: settings.hidePaidContent,
+            onChanged: (value) =>
+                unawaited(_runSetting(() => settings.setHidePaidContent(value))),
+          ),
+          ListTile(
+            title: const Text('重置软广学习记录'),
+            subtitle: Text('已学习 ${settings.adFeedback.learnedRuleCount} 条规则'),
+            trailing: const Icon(Icons.restart_alt),
+            onTap: () => unawaited(_resetAdFeedback()),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _resetAdFeedback() async {
+    final settings = widget.controller.settings;
+    final reset = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('重置软广学习记录？'),
+        content: const Text('清除本机软广标记、学习规则和白名单。手动屏蔽列表保持不变。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('重置'),
+          ),
+        ],
+      ),
+    );
+    if (reset == true) await _runSetting(settings.adFeedback.reset);
+  }
+
   Future<void> _addForum() async {
     final value = await _prompt('添加屏蔽吧', '输入吧名');
     if (value == null) return;
-    await widget.controller.setForumBlocked(value, true);
-    if (mounted) setState(() {});
+    await _runSetting(
+      () => widget.controller.setForumBlocked(value, true),
+      rebuild: true,
+    );
   }
 
   Future<void> _addKeyword() async {
     final value = await _prompt('添加屏蔽关键词', '标题或正文包含该词时隐藏');
     if (value == null) return;
-    await widget.controller.setKeywordBlocked(value, true);
-    if (mounted) setState(() {});
+    await _runSetting(
+      () => widget.controller.setKeywordBlocked(value, true),
+      rebuild: true,
+    );
   }
 
   Future<String?> _prompt(String title, String hint) async {
@@ -558,10 +644,15 @@ class _ContentSettingsScreenState extends State<ContentSettingsScreen> {
                   widget.controller.themePreference,
                 },
                 showSelectedIcon: false,
-                onSelectionChanged: (Set<AppThemePreference> values) async {
-                  await widget.controller.setThemePreference(values.single);
-                  if (mounted) setState(() {});
-                },
+                onSelectionChanged: (Set<AppThemePreference> values) =>
+                    unawaited(
+                      _runSetting(
+                        () => widget.controller.setThemePreference(
+                          values.single,
+                        ),
+                        rebuild: true,
+                      ),
+                    ),
               ),
             ),
           ),
@@ -582,10 +673,12 @@ class _ContentSettingsScreenState extends State<ContentSettingsScreen> {
             title: const Text('优先显示未读内容'),
             subtitle: const Text('按本机浏览历史排列新加载内容，不改变原站推荐'),
             value: widget.controller.unreadFirst,
-            onChanged: (value) async {
-              await widget.controller.setUnreadFirst(value);
-              if (mounted) setState(() {});
-            },
+            onChanged: (value) => unawaited(
+              _runSetting(
+                () => widget.controller.setUnreadFirst(value),
+                rebuild: true,
+              ),
+            ),
           ),
           for (final source in [SourceId.tieba, SourceId.xhs, SourceId.zhihu])
             ListTile(
@@ -597,10 +690,14 @@ class _ContentSettingsScreenState extends State<ContentSettingsScreen> {
                   for (final value in [1, 2, 3])
                     DropdownMenuItem(value: value, child: Text('$value 倍')),
                 ],
-                onChanged: (value) async {
+                onChanged: (value) {
                   if (value == null) return;
-                  await widget.controller.setSourceWeight(source, value);
-                  if (mounted) setState(() {});
+                  unawaited(
+                    _runSetting(
+                      () => widget.controller.setSourceWeight(source, value),
+                      rebuild: true,
+                    ),
+                  );
                 },
               ),
             ),
@@ -610,20 +707,24 @@ class _ContentSettingsScreenState extends State<ContentSettingsScreen> {
             title: const Text('隐藏全部媒体'),
             subtitle: const Text('保留文字内容，不加载图片和视频'),
             value: widget.controller.hideMedia,
-            onChanged: (bool value) async {
-              await widget.controller.setHideMedia(value);
-              if (mounted) setState(() {});
-            },
+            onChanged: (bool value) => unawaited(
+              _runSetting(
+                () => widget.controller.setHideMedia(value),
+                rebuild: true,
+              ),
+            ),
           ),
           SwitchListTile(
             secondary: const Icon(Icons.videocam_off_outlined),
             title: const Text('隐藏视频内容'),
             subtitle: const Text('隐藏包含视频的整条内容'),
             value: widget.controller.hideVideos,
-            onChanged: (bool value) async {
-              await widget.controller.setHideVideos(value);
-              if (mounted) setState(() {});
-            },
+            onChanged: (bool value) => unawaited(
+              _runSetting(
+                () => widget.controller.setHideVideos(value),
+                rebuild: true,
+              ),
+            ),
           ),
           const Divider(),
           Padding(
@@ -642,13 +743,17 @@ class _ContentSettingsScreenState extends State<ContentSettingsScreen> {
                   )
                   .toList(),
               selected: <FeedDensity>{widget.controller.density},
-              onSelectionChanged: (Set<FeedDensity> values) async {
-                await widget.controller.setDensity(values.single);
-                if (mounted) setState(() {});
-              },
+              onSelectionChanged: (Set<FeedDensity> values) => unawaited(
+                _runSetting(
+                  () => widget.controller.setDensity(values.single),
+                  rebuild: true,
+                ),
+              ),
             ),
           ),
           const Divider(height: 32),
+          _adSettings(),
+          const Divider(),
           _RuleHeader(title: '屏蔽的吧', count: forums.length, onAdd: _addForum),
           if (forums.isEmpty)
             const ListTile(title: Text('未屏蔽任何贴吧'))
@@ -659,10 +764,12 @@ class _ContentSettingsScreenState extends State<ContentSettingsScreen> {
                 title: Text('$forum吧'),
                 trailing: IconButton(
                   tooltip: '解除屏蔽',
-                  onPressed: () async {
-                    await widget.controller.setForumBlocked(forum, false);
-                    if (mounted) setState(() {});
-                  },
+                  onPressed: () => unawaited(
+                    _runSetting(
+                      () => widget.controller.setForumBlocked(forum, false),
+                      rebuild: true,
+                    ),
+                  ),
                   icon: const Icon(Icons.close),
                 ),
               ),
@@ -681,10 +788,12 @@ class _ContentSettingsScreenState extends State<ContentSettingsScreen> {
                 subtitle: Text('${author.ref.source.label} · ${author.ref.id}'),
                 trailing: IconButton(
                   tooltip: '解除屏蔽作者',
-                  onPressed: () async {
-                    await toggleAuthorBlock(context, widget.controller, author);
-                    if (mounted) setState(() {});
-                  },
+                  onPressed: () => unawaited(
+                    _runSetting(
+                      () => toggleAuthorBlock(context, widget.controller, author),
+                      rebuild: true,
+                    ),
+                  ),
                   icon: const Icon(Icons.close),
                 ),
               ),
@@ -703,10 +812,12 @@ class _ContentSettingsScreenState extends State<ContentSettingsScreen> {
                 title: Text(keyword),
                 trailing: IconButton(
                   tooltip: '删除关键词',
-                  onPressed: () async {
-                    await widget.controller.setKeywordBlocked(keyword, false);
-                    if (mounted) setState(() {});
-                  },
+                  onPressed: () => unawaited(
+                    _runSetting(
+                      () => widget.controller.setKeywordBlocked(keyword, false),
+                      rebuild: true,
+                    ),
+                  ),
                   icon: const Icon(Icons.close),
                 ),
               ),

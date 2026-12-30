@@ -5,8 +5,12 @@ import java.net.URL
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -243,6 +247,77 @@ class MediaImageLoaderTest {
         for (length in little.indices) assertEquals(1, jpegOrientation(little.copyOf(length)))
         little[header.size + 7] = 127
         assertEquals(1, jpegOrientation(little))
+
+        // Consecutive 0xFF fill bytes and standalone 0-length markers before EXIF APP1.
+        val padded = byteArrayOf(
+            -1, -40, // SOI
+            -1, 1, // TEM (standalone)
+            -1, -1, -48, // padded RST0 (standalone)
+            -1, -1, -31, 0, 30, // 0xFF 0xFF 0xE1 APP1
+        ) + "Exif".toByteArray() + ByteArray(2) +
+            byteArrayOf(73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3, 0, 1, 0, 0, 0, 8, 0, 0, 0)
+        assertEquals(8, jpegOrientation(padded))
+    }
+
+    @Test fun releasesDecodeSlotsAndRepliesOnOutOfMemoryAndRejectedDecode() {
+        val normalizeCalls = AtomicInteger()
+        val oomLoader = MediaImageLoader(
+            cache = ImageDiskCache(temp.newFolder()),
+            open = { url -> Connection(url) },
+            normalize = { data, _ ->
+                if (normalizeCalls.incrementAndGet() <= 3) throw OutOfMemoryError("decode oom")
+                data
+            },
+        )
+        try {
+            // Exceeds the 2 decodeSlots permits to verify OOM releases slots and clears active[id].
+            repeat(3) {
+                val replies = LinkedBlockingQueue<Result<ByteArray>>()
+                oomLoader.fetchImage("oom", mapOf("url" to "https://xhscdn.com/oom", "source" to "xhs")) {
+                    replies.add(it)
+                }
+                assertTrue(replies.await().exceptionOrNull() is OutOfMemoryError)
+            }
+            val recovered = LinkedBlockingQueue<Result<ByteArray>>()
+            oomLoader.fetchImage("oom", mapOf("url" to "https://xhscdn.com/oom", "source" to "xhs")) {
+                recovered.add(it)
+            }
+            assertArrayEquals(bytes, recovered.await().getOrThrow())
+        } finally {
+            oomLoader.close()
+        }
+
+        val backing = Executors.newSingleThreadExecutor()
+        val executeCalls = AtomicInteger()
+        val rejectingDecoders = object : ExecutorService by backing {
+            override fun execute(command: Runnable) {
+                if (executeCalls.incrementAndGet() <= 3) throw RejectedExecutionException("busy")
+                backing.execute(command)
+            }
+        }
+        val rejectLoader = MediaImageLoader(
+            cache = ImageDiskCache(temp.newFolder()),
+            open = { url -> Connection(url) },
+            normalize = { data, _ -> data },
+            decoders = rejectingDecoders,
+        )
+        try {
+            // Exceeds the 2 decodeSlots permits to verify RejectedExecutionException releases slots.
+            repeat(3) {
+                val replies = LinkedBlockingQueue<Result<ByteArray>>()
+                rejectLoader.fetchImage("rej", mapOf("url" to "https://xhscdn.com/rej", "source" to "xhs")) {
+                    replies.add(it)
+                }
+                assertTrue(replies.await().exceptionOrNull() is RejectedExecutionException)
+            }
+            val recovered = LinkedBlockingQueue<Result<ByteArray>>()
+            rejectLoader.fetchImage("rej", mapOf("url" to "https://xhscdn.com/rej", "source" to "xhs")) {
+                recovered.add(it)
+            }
+            assertArrayEquals(bytes, recovered.await().getOrThrow())
+        } finally {
+            rejectLoader.close()
+        }
     }
 
     @Test fun boundsSampledPixelsAndReleasesPermits() {
